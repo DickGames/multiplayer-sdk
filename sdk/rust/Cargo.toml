@@ -1,0 +1,11 @@
+[package]
+name = "dg-match-sdk"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+[dependencies]
+serde = { version = "1", default-features = false, features = ["alloc","derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+wit-bindgen = { version = "=0.46.0", default-features = false, features = ["macros","realloc"] }
+spin = { version = "0.10", default-features = false, features = ["mutex","spin_mutex"] }
+dlmalloc = { version = "0.2", default-features = false, features = ["global"] }

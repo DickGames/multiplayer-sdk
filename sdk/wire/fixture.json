@@ -1,0 +1,6 @@
+{
+ "Input":{"choice":[1,"uint64"]},
+ "View":{"low":[1,"sint64"],"high":[2,"uint64"],"speed":[3,"float"],"cells":[4,"uint32?[]"],"label":[5,"string?"]},
+ "Round":{"ready":[1,"bool"],"scores":[2,"uint32[]"]},
+ "Result":{"winner":[1,"uint32?"]}
+}

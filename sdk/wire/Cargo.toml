@@ -1,0 +1,11 @@
+[package]
+name = "arena-wire"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+prost = "0.14"
+serde_json = "1"

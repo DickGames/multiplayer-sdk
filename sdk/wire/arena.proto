@@ -1,0 +1,37 @@
+syntax = "proto3";
+package dickgames.arena.v1;
+enum Kind {
+ UNKNOWN = 0; AUTH = 1; INPUT = 2; LEAVE = 3; STATE = 4; ACK = 5;
+ FINISHED = 6; ERROR = 7; SIGNAL = 8; REACTION = 9; SCHEMA = 10;
+}
+message Frame {
+ Kind type = 1;
+ optional string match_id = 2;
+ optional string ticket = 3;
+ optional uint32 protocol = 4;
+ optional uint64 seq = 5;
+ optional bytes payload = 6; // game.Input
+ optional uint64 tick = 7;
+ optional uint64 ack = 8;
+ optional bytes view = 9; // game.View
+ optional bytes result = 10; // game.Result
+ optional string status = 11;
+ optional string reason = 12;
+ optional string game_id = 13;
+ optional string release = 14;
+ optional Score score = 15;
+ optional string code = 16;
+ optional uint64 expected_seq = 17;
+ optional uint32 seat = 18;
+ optional bool team_only = 19;
+ optional string signal = 20;
+ optional string emoji = 21;
+ Schema schema = 22;
+ optional bytes round = 23; // game.Round, reused until replaced
+ optional bool null_result = 24;
+ optional uint64 processed_ack = 25;
+}
+message Score { repeated uint32 values = 1; }
+message Schema { repeated Record records = 1; }
+message Record { string name = 1; repeated Field fields = 2; }
+message Field { string name = 1; uint32 number = 2; string type = 3; }
