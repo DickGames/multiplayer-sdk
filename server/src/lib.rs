@@ -3,5 +3,6 @@ pub mod db_jobs;
 pub mod metrics;
 pub mod persistence;
 pub mod replication;
+pub mod runtime;
 pub mod sessions;
 pub mod timing;

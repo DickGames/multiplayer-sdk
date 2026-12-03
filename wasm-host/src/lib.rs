@@ -1,5 +1,5 @@
 //! Sandboxed synchronous rule execution. No ambient host imports are linked.
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
 use std::{
     io::{self, Write},
@@ -197,5 +197,17 @@ impl Instance {
         ensure!(bytes.len() <= MAX_CHECKPOINT, "checkpoint exceeds budget");
         self.reset_budget()?;
         reply(self.bindings.call_restore(&mut self.store, bytes)?)
+    }
+}
+
+impl multiplayer_server::runtime::Rules for Instance {
+    fn advance(&mut self, now_ms: u64, dt_us: u32, events: &Value) -> Result<Option<Value>> {
+        Instance::advance(self, now_ms, dt_us, events)
+    }
+    fn view(&mut self, seat: u32) -> Result<Value> {
+        Instance::view(self, seat)
+    }
+    fn save(&mut self) -> Result<Vec<u8>> {
+        Instance::save(self)
     }
 }

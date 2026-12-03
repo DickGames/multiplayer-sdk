@@ -32,3 +32,9 @@ Keep account transactions separate from recoverable simulation snapshots.
 
 Run cargo test --manifest-path server/Cargo.toml and cargo test
 --manifest-path sdk/wire/Cargo.toml. Build the optional host separately.
+
+Native rules implement server::runtime::Rules. The same execution step handles
+projection, scheduling and optional snapshots for native and Wasm instances.
+MemoryStore retains a single in-process recovery image. Arena supplies its
+own lease-fenced PostgreSQL writer. The browser motion decoder is exported
+at /motion. Swift hosts can compile native/Motion.swift into their target.

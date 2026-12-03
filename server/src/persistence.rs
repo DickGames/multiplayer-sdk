@@ -111,3 +111,62 @@ impl Saving {
         }
     }
 }
+
+/// One in-memory recovery slot per session. Suitable for local hosts and tests.
+/// The process owns this state and cannot recover it after a restart.
+#[derive(Default, Clone)]
+pub struct MemoryStore(std::sync::Arc<tokio::sync::Mutex<Option<Checkpoint>>>);
+impl MemoryStore {
+    pub async fn take(&self) -> Option<Checkpoint> {
+        self.0.lock().await.take()
+    }
+}
+impl CheckpointWriter for MemoryStore {
+    fn checkpoint(
+        &self,
+        tick: i64,
+        clock: i64,
+        acknowledged: Vec<i64>,
+        bytes: Vec<u8>,
+    ) -> JoinHandle<Result<()>> {
+        let state = self.0.clone();
+        tokio::spawn(async move {
+            *state.lock().await = Some(Checkpoint {
+                snapshot: Snapshot {
+                    tick,
+                    clock,
+                    acknowledged,
+                    views: vec![],
+                },
+                bytes,
+            });
+            Ok(())
+        })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn drain_persists_newest() {
+        let store = MemoryStore::default();
+        let mut q = Checkpoints::default();
+        for tick in 1..=3 {
+            q.submit(
+                &store,
+                Checkpoint {
+                    snapshot: Snapshot {
+                        tick,
+                        clock: tick,
+                        acknowledged: vec![tick],
+                        views: vec![],
+                    },
+                    bytes: vec![tick as u8],
+                },
+            )
+        }
+        assert_eq!(q.committed(&store).await.unwrap().tick, 1);
+        q.drain(&store).await.unwrap();
+        assert_eq!(store.take().await.unwrap().bytes, vec![3]);
+    }
+}

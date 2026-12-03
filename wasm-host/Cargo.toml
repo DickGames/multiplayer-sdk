@@ -8,3 +8,4 @@ publish=false
 anyhow="1"
 serde_json="1"
 wasmtime={version="=36.0.23",default-features=false,features=["component-model","cranelift","runtime","std"]}
+multiplayer-server={path="../server"}
