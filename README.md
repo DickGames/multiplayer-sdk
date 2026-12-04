@@ -38,3 +38,20 @@ projection, scheduling and optional snapshots for native and Wasm instances.
 MemoryStore retains a single in-process recovery image. Arena supplies its
 own lease-fenced PostgreSQL writer. The browser motion decoder is exported
 at /motion. Swift hosts can compile native/Motion.swift into their target.
+
+For a live room, give each recipient a replication::Delivery cursor. Reset it
+at the admission revision when switching visibility groups. Supply an ordered
+snapshot to replication::publish and use sessions::Connections to fence stale
+disconnects after replacement. The host chooses the grace period and validates
+the seat before attaching a new generation.
+
+Browser clients can import socketSession and peerRoster from
+@dickgames/multiplayer-sdk/session. Attach a socket on each attempt, call ready
+after admission, and stop on terminal rejection. See sdk/browser/session.test.js
+for reconnect and interpolation examples.
+
+Native hosts can compile native/{Session,Motion,Wire}.swift and include Wire.h
+in the bridging header. Implement the three C callbacks with multiplayer-native
+convert and release, supplying the application's codec. Swift copies each result
+before releasing it. Use MultiplayerSession on the main thread and call ready
+after admission. A disconnect callback can schedule a retry or end the session.

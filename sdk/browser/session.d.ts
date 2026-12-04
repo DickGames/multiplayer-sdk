@@ -1,0 +1,27 @@
+export interface SocketAttempt {
+  attach(socket: WebSocket, handlers: { open(): void; message(event: MessageEvent): void }): void
+  ready(): void
+  stop(): void
+  active(): boolean
+  signal: AbortSignal
+}
+export function socketSession(options: {
+  start(attempt: SocketAttempt): void | Promise<void>
+  disconnected?(): void
+  initialDelay?: number
+  maxDelay?: number
+  handshakeTimeout?: number
+}): { connect(): void; stop(): void; readonly socket?: WebSocket }
+
+type Pose = [number, number, number, number]
+export function peerRoster<Id, Extra extends unknown[], Value>(options: {
+  create(row: [Id, Pose, ...Extra]): Value
+  update?(value: Value, row: [Id, Pose, ...Extra]): void
+  remove?(value: Value): void
+  smoothing: number
+  snapDistance: number
+}): {
+  sync(rows: [Id, Pose, ...Extra][]): void
+  sample(dt: number, visit: (id: Id, pose: Pose, value: Value) => void): void
+  readonly size: number
+}

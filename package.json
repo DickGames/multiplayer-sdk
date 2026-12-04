@@ -7,6 +7,7 @@
   "exports": {
     "./match": "./sdk/browser/match-v1.js",
     "./local": "./sdk/browser/local.js",
+    "./session": "./sdk/browser/session.js",
     "./motion": "./sdk/browser/motion.js"
   },
   "files": [

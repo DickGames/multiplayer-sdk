@@ -130,3 +130,101 @@ pub fn visible<T: Replica + Clone>(items: &[T], center: [f32; 2], radius: f32) -
         .cloned()
         .collect()
 }
+
+/// Publish only changed snapshots. Take the revision and ordered roster under
+/// the same application lock. One publisher owns each visibility group.
+pub async fn publish<P: Replica, F: Future<Output = (u64, Vec<P>)>>(
+    frames: &tokio::sync::watch::Sender<std::sync::Arc<Frame<P>>>,
+    period: std::time::Duration,
+    revision: impl Fn() -> u64,
+    snapshot: impl Fn() -> F,
+) {
+    let mut tick = tokio::time::interval(period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let previous = frames.borrow().clone();
+        if previous.revision == revision() {
+            continue;
+        }
+        let (revision, players) = snapshot().await;
+        frames.send_replace(previous.next(revision, players).into());
+    }
+}
+
+/// One per recipient. Reset on travel or reconnect to require a fresh roster.
+pub struct Delivery {
+    minimum: u64,
+    delivered: Option<u64>,
+}
+
+impl Delivery {
+    pub fn from_revision(minimum: u64) -> Self {
+        Self {
+            minimum,
+            delivered: None,
+        }
+    }
+
+    /// Advance only after a successful write, including when cancelled mid-send.
+    pub async fn send<P: Replica, F: Future<Output = bool>>(
+        &mut self,
+        frame: &Frame<P>,
+        write: impl FnOnce(Bytes) -> F,
+    ) -> bool {
+        if frame.revision < self.minimum || self.delivered.is_some_and(|r| frame.revision <= r) {
+            return true;
+        }
+        if let Some(bytes) = frame.message(self.delivered) {
+            if !write(bytes).await {
+                return false;
+            }
+        }
+        self.delivered = Some(frame.revision);
+        true
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    struct Actor(u8, f32);
+    impl Replica for Actor {
+        fn same_slot(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+        fn position(&self) -> [f32; 3] {
+            [self.1, 0., 0.]
+        }
+        fn roster(_: &[Self]) -> Bytes {
+            Bytes::from_static(b"roster")
+        }
+        fn motion(data: Bytes) -> Bytes {
+            data
+        }
+    }
+
+    #[tokio::test]
+    async fn skips_stale_frames_and_retries_from_last_success() {
+        let initial = Frame::default().next(1, vec![Actor(1, 0.), Actor(2, 0.)]);
+        let first = initial.next(2, vec![Actor(1, 1.), Actor(2, 0.)]);
+        let second = first.next(3, vec![Actor(1, 2.), Actor(2, 0.)]);
+        let third = second.next(4, vec![Actor(1, 2.), Actor(2, 1.)]);
+        let replaced = third.next(5, vec![Actor(3, 2.), Actor(2, 1.)]);
+        let mut cursor = Delivery::from_revision(2);
+        assert!(cursor.send(&initial, |_| async { panic!() }).await);
+        assert!(
+            cursor
+                .send(&first, |b| async move { b == &b"roster"[..] })
+                .await
+        );
+        assert!(!cursor.send(&second, |_| async { false }).await);
+        assert!(cursor.send(&third, |b| async move { b[3] == 2 }).await);
+        assert!(
+            cursor
+                .send(&replaced, |b| async move { b == &b"roster"[..] })
+                .await
+        );
+    }
+}

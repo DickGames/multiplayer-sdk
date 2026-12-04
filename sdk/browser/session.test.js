@@ -1,0 +1,70 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { socketSession, peerRoster } from './session.js'
+
+test('replacing a socket fences delayed messages, admission and close', () => {
+  const attempts = [], messages = []
+  const session = socketSession({
+    start(attempt) {
+      attempts.push(attempt)
+      attempt.attach({ readyState: 1, close() { this.readyState = 3 } }, {
+        open: attempt.ready, message: event => messages.push(event.data)
+      })
+    }
+  })
+  session.connect()
+  const first = session.socket
+  const late = first.onmessage, close = first.onclose
+  session.connect()
+  late({ data: 'old' })
+  close()
+  attempts[0].stop()
+  session.socket.onmessage({ data: 'new' })
+  assert.equal(first.readyState, 3)
+  assert.ok(attempts[0].signal.aborted)
+  assert.deepEqual(messages, ['new'])
+  session.stop()
+  assert.equal(session.socket, undefined)
+})
+
+test('retry cancels on stop and resets after admission', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const attempts = []
+  const session = socketSession({
+    initialDelay: 5, maxDelay: 20, handshakeTimeout: 10,
+    start(attempt) {
+      attempts.push(attempt)
+      attempt.attach({ readyState: 0, close() {} }, { open() {}, message() {} })
+    }
+  })
+  session.connect()
+  t.mock.timers.tick(10)
+  t.mock.timers.tick(5)
+  assert.equal(attempts.length, 2)
+  attempts[1].ready()
+  session.socket.onclose()
+  t.mock.timers.tick(5)
+  assert.equal(attempts.length, 3)
+  session.socket.onclose()
+  session.stop()
+  t.mock.timers.tick(100)
+  assert.equal(attempts.length, 3)
+})
+
+test('roster follows identities, blends shortest yaw and snaps teleports', () => {
+  const removed = []
+  const peers = peerRoster({
+    create: ([id]) => ({ id }), update: (peer, row) => { peer.name = row[2] },
+    remove: peer => removed.push(peer.id), smoothing: Math.log(2), snapDistance: 4
+  })
+  peers.sync([[1,[0,0,0,3],'one'], [2,[0,0,0,0],'two']])
+  peers.sync([[2,[50,0,0,0],'two'], [1,[2,0,0,-3],'renamed']])
+  const poses = new Map()
+  peers.sample(1, (id, pose, peer) => poses.set(id, {pose, peer}))
+  assert.equal(poses.get(2).pose[0], 50)
+  assert.equal(poses.get(1).pose[0], 1)
+  assert.equal(poses.get(1).peer.name, 'renamed')
+  assert.ok(Math.abs(poses.get(1).pose[3] - Math.PI) < 1e-6)
+  peers.sync([[1,[2,0,0,-3],'renamed']])
+  assert.deepEqual(removed, [2])
+})
