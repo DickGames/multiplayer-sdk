@@ -22,6 +22,8 @@ export function peerRoster<Id, Extra extends unknown[], Value>(options: {
   snapDistance: number
 }): {
   sync(rows: [Id, Pose, ...Extra][]): void
-  sample(dt: number, visit: (id: Id, pose: Pose, value: Value) => void): void
+  move(id: Id, goal: Pose): void
+  forEach(visit: (id: Id, value: Value, pose: Pose) => void): void
+  sample(dt: number, visit: (id: Id, pose: Pose, value: Value, goal: Pose) => void): void
   readonly size: number
 }

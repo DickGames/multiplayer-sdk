@@ -83,6 +83,15 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance }) 
       update?.(peer.value, row)
     }
   }
+  // Compact motion deltas can arrive between complete rosters. Only
+  // membership snapshots create peers, so a delayed delta cannot revive one.
+  function move(id, goal) {
+    const peer = peers.get(id)
+    if (peer) peer.goal = goal
+  }
+  function forEach(visit) {
+    for (const [id, peer] of peers) visit(id, peer.value, peer.pose)
+  }
   function sample(dt, visit) {
     const blend = 1 - Math.exp(-Math.max(0, dt) * smoothing)
     for (const [id, { pose, goal, value }] of peers) {
@@ -91,8 +100,8 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance }) 
       for (let i = 0; i < 3; i++) pose[i] += k * (goal[i] - pose[i])
       const yaw = goal[3] - pose[3]
       pose[3] += k * Math.atan2(Math.sin(yaw), Math.cos(yaw))
-      visit(id, pose, value)
+      visit(id, pose, value, goal)
     }
   }
-  return { sync, sample, get size() { return peers.size } }
+  return { sync, move, forEach, sample, get size() { return peers.size } }
 }
