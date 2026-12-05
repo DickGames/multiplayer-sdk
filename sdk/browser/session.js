@@ -112,9 +112,10 @@ export function signalChannel() {
   let pending
   const seen = new Map()
   return {
-    queue(code, target = 0) {
+    queue(code, target = 0, invite) {
       if (pending || typeof code !== 'string' || !code || !Number.isSafeInteger(target) || target < 0) return false
-      pending = {code, target}
+      if (invite !== undefined && (!Number.isSafeInteger(invite) || invite < 1 || !target)) return false
+      pending = invite === undefined ? {code, target} : {code, target, invite}
       return true
     },
     packet(pose) {

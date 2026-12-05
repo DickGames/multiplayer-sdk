@@ -66,3 +66,15 @@ Directed signals appear only in sender and recipient snapshots. They are transie
 UI cues, not reliable messages. The host controls which metadata is public.
 Use `signalChannel()` from the browser session module to queue a single action,
 encode the next pose and deduplicate snapshot effects. Reset on reconnect.
+
+Enable optional paired actions with `Rooms::with_pairs(codes, invite_ttl,
+pair_ttl, near)`. Supply a symmetric proximity check for your pose format.
+Send a paired code to a nonzero peer ID. Only the two participants see
+`[seq, code, recipientId]` on the inviter row. Reply with
+`queue("accept", inviterId, seq)` or `queue("decline", inviterId, seq)`.
+The packet adds the numeric `invite` field. Only one pending or active pair
+per visit is allowed. Leaving range cancels a pending invitation. Declining
+clears it. Acceptance publishes `[newSeq, "pair:"+code, recipientId]` on
+the inviter row to current observers. Deduplicate by inviter and new sequence.
+The server compares reported poses. Hosts needing authoritative movement
+must validate poses before calling update.

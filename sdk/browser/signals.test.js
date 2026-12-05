@@ -15,3 +15,13 @@ test('signals are sent once and replayed snapshots do not restart them',()=>{
  assert.equal(s.packet(pose),pose)
  s.reset();assert.ok(s.receive(3,[1,'a',0]))
 })
+test('replies carry the invitation sequence and paired effects deduplicate by sender',()=>{
+ const s=signalChannel(),pose=[0,0,0,0]
+ assert.ok(!s.queue('accept',3,0))
+ assert.ok(!s.queue('accept',0,4))
+ assert.ok(s.queue('accept',3,4))
+ assert.deepEqual(s.packet(pose),{pose,code:'accept',target:3,invite:4})
+ assert.ok(s.receive(3,[4,'link',7]))
+ assert.ok(s.receive(3,[5,'pair:link',7]))
+ assert.ok(!s.receive(3,[5,'pair:link',7]))
+})
