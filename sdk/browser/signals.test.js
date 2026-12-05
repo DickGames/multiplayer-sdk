@@ -25,3 +25,11 @@ test('replies carry the invitation sequence and paired effects deduplicate by se
  assert.ok(s.receive(3,[5,'pair:link',7]))
  assert.ok(!s.receive(3,[5,'pair:link',7]))
 })
+test('a valid release takes priority over a queued action',()=>{
+ const s=signalChannel(),pose=[0,0,0,0]
+ assert.ok(s.queue('wave'))
+ assert.ok(!s.queue('release',2,0))
+ assert.ok(s.queue('release',2,9))
+ assert.ok(!s.queue('wave'))
+ assert.deepEqual(s.packet(pose),{pose,code:'release',target:2,invite:9})
+})

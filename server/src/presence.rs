@@ -23,9 +23,8 @@ pub enum Input {
 #[derive(Clone, Serialize, Debug, PartialEq)]
 pub struct Signal(pub u64, pub String, pub u32);
 struct PairRules {
-    codes: HashSet<String>,
     invite_ttl: Duration,
-    pair_ttl: Duration,
+    lifetimes: HashMap<String, Option<Duration>>,
     near: fn(Pose, Pose) -> bool,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -33,12 +32,18 @@ enum Kind {
     Signal,
     Invite,
     Pair,
+    Hold,
 }
 struct Event {
     signal: Signal,
-    expires: Instant,
+    expires: Option<Instant>,
     kind: Kind,
     to: HashSet<u32>,
+}
+impl Event {
+    fn live(&self, now: Instant) -> bool {
+        self.expires.is_none_or(|end| now < end)
+    }
 }
 struct Peer<T> {
     meta: T,
@@ -84,7 +89,8 @@ impl<T> Rooms<T> {
         pair_ttl: Duration,
         near: fn(Pose, Pose) -> bool,
     ) -> Self {
-        let reserved = |s: &str| matches!(s, "accept" | "decline") || s.starts_with("pair:");
+        let reserved =
+            |s: &str| matches!(s, "accept" | "decline" | "release") || s.starts_with("pair:");
         assert!(self.codes.iter().all(|c| !reserved(c)));
         assert!(
             codes
@@ -92,11 +98,23 @@ impl<T> Rooms<T> {
                 .all(|c| !c.is_empty() && !reserved(c) && !self.codes.contains(*c))
         );
         self.pairs = Some(PairRules {
-            codes: codes.iter().map(|c| c.to_string()).collect(),
+            lifetimes: codes
+                .iter()
+                .map(|c| (c.to_string(), Some(pair_ttl)))
+                .collect(),
             invite_ttl,
-            pair_ttl,
             near,
         });
+        self
+    }
+    /// Override the accepted lifetime for a configured pair code. None keeps
+    /// the pair visible until release, separation or disconnect.
+    pub fn with_pair_lifetime(mut self, code: &str, duration: Option<Duration>) -> Self {
+        *self
+            .pairs
+            .as_mut()
+            .and_then(|p| p.lifetimes.get_mut(code))
+            .expect("configure the pair code first") = duration;
         self
     }
     pub fn join(&mut self, room: &str, meta: T) -> Visit {
@@ -176,12 +194,14 @@ impl<T> Rooms<T> {
             return false;
         };
         peer.pose = Some(pose);
-        // Moving out of range cancels an invitation permanently, even if both
+        // Moving out of range cancels an invitation or hold permanently, even if both
         // visitors return before the original deadline.
         if let Some(rules) = &self.pairs {
             let invalid = peers.iter().find_map(|(&id, p)| {
                 let e = p.event.as_ref()?;
-                if e.expires <= now || e.kind != Kind::Invite || (id != v.id && e.signal.2 != v.id)
+                if !e.live(now)
+                    || !matches!(e.kind, Kind::Invite | Kind::Hold)
+                    || (id != v.id && e.signal.2 != v.id)
                 {
                     return None;
                 }
@@ -200,12 +220,26 @@ impl<T> Rooms<T> {
         let mut kind = Kind::Signal;
         let mut ttl = self.ttl;
         if let Some(rules) = &self.pairs {
+            if a.code == "release" {
+                for (&id, p) in peers.iter_mut() {
+                    if p.event.as_ref().is_some_and(|e| {
+                        e.kind == Kind::Hold
+                            && Some(e.signal.0) == a.invite
+                            && ((id == v.id && e.signal.2 == a.target)
+                                || (id == a.target && e.signal.2 == v.id))
+                    }) {
+                        p.event = None;
+                        break;
+                    }
+                }
+                return true;
+            }
             if matches!(a.code.as_str(), "accept" | "decline") {
                 let Some(e) = peers.get(&a.target).and_then(|p| p.event.as_ref()) else {
                     return true;
                 };
                 if e.kind != Kind::Invite
-                    || e.expires <= now
+                    || !e.live(now)
                     || e.signal.2 != v.id
                     || Some(e.signal.0) != a.invite
                 {
@@ -215,6 +249,7 @@ impl<T> Rooms<T> {
                     peers.get_mut(&a.target).unwrap().event = None;
                     return true;
                 }
+                let lifetime = rules.lifetimes[&e.signal.1];
                 let code = format!("pair:{}", e.signal.1);
                 let to = peers.keys().copied().collect();
                 peers.get_mut(&v.id).unwrap().event = None;
@@ -222,8 +257,12 @@ impl<T> Rooms<T> {
                 sender.seq += 1;
                 sender.event = Some(Event {
                     signal: Signal(sender.seq, code, v.id),
-                    kind: Kind::Pair,
-                    expires: now + rules.pair_ttl,
+                    kind: if lifetime.is_none() {
+                        Kind::Hold
+                    } else {
+                        Kind::Pair
+                    },
+                    expires: lifetime.map(|d| now + d),
                     to,
                 });
                 return true;
@@ -231,16 +270,14 @@ impl<T> Rooms<T> {
             let busy = |who| {
                 peers.iter().any(|(&id, p)| {
                     p.event.as_ref().is_some_and(|e| {
-                        e.expires > now
-                            && e.kind != Kind::Signal
-                            && (id == who || e.signal.2 == who)
+                        e.live(now) && e.kind != Kind::Signal && (id == who || e.signal.2 == who)
                     })
                 })
             };
             if busy(v.id) {
                 return true;
             }
-            if rules.codes.contains(&a.code) {
+            if rules.lifetimes.contains_key(&a.code) {
                 if a.target == 0
                     || a.target == v.id
                     || busy(a.target)
@@ -275,7 +312,7 @@ impl<T> Rooms<T> {
         peer.last = Some(now);
         peer.event = Some(Event {
             signal: Signal(peer.seq, a.code, a.target),
-            expires: now + ttl,
+            expires: Some(now + ttl),
             kind,
             to,
         });
@@ -298,7 +335,7 @@ impl<T> Rooms<T> {
                 let event = p
                     .event
                     .as_ref()
-                    .filter(|e| now < e.expires && e.to.contains(&v.id))
+                    .filter(|e| e.live(now) && (e.kind == Kind::Hold || e.to.contains(&v.id)))
                     .map(|e| &e.signal);
                 Some((id, &p.meta, p.pose?, event))
             })
@@ -382,6 +419,69 @@ mod tests {
         r.update(&a, act("link", b.id), t);
         r.leave(&b);
         assert_eq!(event(&r, &a, t), None);
+    }
+    #[test]
+    fn persistent_pairs_follow_consent_not_the_invite_timer() {
+        let mut r = Rooms::new(5, Duration::ZERO, Duration::from_secs(4), &["wave"])
+            .with_pairs(
+                &["link", "spin"],
+                Duration::from_secs(12),
+                Duration::from_secs(3),
+                |a, b| (a[0] - b[0]).abs() <= 1.,
+            )
+            .with_pair_lifetime("link", None)
+            .with_pair_lifetime("spin", Some(Duration::from_secs(6)));
+        let mut t = Instant::now();
+        let a = r.join("x", ());
+        let b = r.join("x", ());
+        let c = r.join("x", ());
+        for v in [&a, &b, &c] {
+            r.update(v, Input::Move([0.; 4]), t);
+        }
+        let event = |r: &Rooms<()>, v: &Visit, t| {
+            r.snapshot(v, t)
+                .into_iter()
+                .find(|row| row.0 == a.id)
+                .unwrap()
+                .3
+                .cloned()
+        };
+        r.update(&a, act("spin", b.id), t);
+        r.update(&b, reply("accept", a.id, 1), t);
+        assert!(event(&r, &c, t + Duration::from_secs(5)).is_some());
+        t += Duration::from_secs(6);
+        assert_eq!(event(&r, &c, t), None);
+        for (n, reason) in ["recipient", "sender", "distance", "disconnect"]
+            .into_iter()
+            .enumerate()
+        {
+            let seq = 4 + 2 * n as u64;
+            r.update(&a, act("link", b.id), t);
+            r.update(&b, reply("accept", a.id, seq - 1), t);
+            t += Duration::from_secs(120);
+            let observer = r.join("x", ());
+            r.update(&c, reply("release", a.id, seq), t);
+            r.update(&b, reply("release", a.id, seq - 2), t);
+            assert_eq!(
+                event(&r, &observer, t),
+                Some(Signal(seq, "pair:link".into(), b.id))
+            );
+            r.leave(&observer);
+            match reason {
+                "recipient" => {
+                    r.update(&b, reply("release", a.id, seq), t);
+                }
+                "sender" => {
+                    r.update(&a, reply("release", b.id, seq), t);
+                }
+                "distance" => {
+                    r.update(&b, Input::Move([2.; 4]), t);
+                    r.update(&b, Input::Move([0.; 4]), t);
+                }
+                _ => r.leave(&b),
+            }
+            assert_eq!(event(&r, &c, t), None);
+        }
     }
     #[test]
     fn audience_expiry_and_limits() {

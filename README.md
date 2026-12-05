@@ -78,3 +78,10 @@ clears it. Acceptance publishes `[newSeq, "pair:"+code, recipientId]` on
 the inviter row to current observers. Deduplicate by inviter and new sequence.
 The server compares reported poses. Hosts needing authoritative movement
 must validate poses before calling update.
+
+Use `with_pair_lifetime(code, Some(duration))` for a custom animation time,
+or `None` for a persistent pair. A persistent pair stays in every snapshot,
+including those of later arrivals. Render it while present and clear it when
+absent. Either participant can end it with `queue("release", otherId, pairSeq)`,
+using the accepted sequence. Release takes priority over queued actions.
+Separation or disconnect also ends it.
