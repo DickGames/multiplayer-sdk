@@ -72,3 +72,23 @@ test('roster follows identities, blends shortest yaw and snaps teleports', () =>
   peers.sample(1, (id, pose) => assert.equal(pose[0], 10))
   assert.deepEqual(removed, [2])
 })
+
+test('terminal close can stop the attempt before automatic retry', () => {
+  let failures = 0
+  const session = socketSession({
+    start({attach,stop}) {
+      attach({readyState:1,close(){}}, {
+        open(){}, message(){}, close(event){if(event.code===4001)stop()}
+      })
+    },
+    disconnected(){failures++}
+  })
+  session.connect()
+  session.socket.onclose({code:4001})
+  assert.equal(failures,0)
+  assert.equal(session.socket,undefined)
+  session.connect()
+  session.socket.onclose({code:1006})
+  assert.equal(failures,1)
+  session.stop()
+})

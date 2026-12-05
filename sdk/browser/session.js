@@ -36,7 +36,7 @@ export function socketSession({ start, disconnected, initialDelay = 500, maxDela
       delay = initialDelay
       clearTimeout(attempt.deadline)
     }
-    function attach(ws, { open, message }) {
+    function attach(ws, { open, message, close }) {
       if (!active() || attempt.socket) {
         ws.close()
         return
@@ -47,7 +47,10 @@ export function socketSession({ start, disconnected, initialDelay = 500, maxDela
         if (!active()) return
         try { callback(event) } catch { fail() }
       }
-      ws.onclose = fail
+      ws.onclose = event => {
+        if (close) invoke(close, event)
+        fail()
+      }
       ws.onmessage = event => invoke(message, event)
       ws.onopen = () => invoke(open)
       if (ws.readyState === 1) ws.onopen()

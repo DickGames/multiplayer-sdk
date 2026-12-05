@@ -1,5 +1,5 @@
 export interface SocketAttempt {
-  attach(socket: WebSocket, handlers: { open(): void; message(event: MessageEvent): void }): void
+  attach(socket: WebSocket, handlers: { open(): void; message(event: MessageEvent): void; close?(event: CloseEvent): void }): void
   ready(): void
   stop(): void
   active(): boolean

@@ -46,19 +46,23 @@ impl Event {
     }
 }
 struct Peer<T> {
+    subject: Option<String>,
+    rendezvous: Option<String>,
+    blocked: HashSet<String>,
     meta: T,
     pose: Option<Pose>,
     seq: u64,
     event: Option<Event>,
     last: Option<Instant>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Visit {
     pub id: u32,
     room: String,
     instance: usize,
 }
 pub struct Rooms<T> {
+    subjects: HashMap<String, Visit>,
     capacity: usize,
     cooldown: Duration,
     ttl: Duration,
@@ -71,6 +75,7 @@ impl<T> Rooms<T> {
     pub fn new(capacity: usize, cooldown: Duration, ttl: Duration, codes: &[&str]) -> Self {
         assert!(capacity > 0);
         Self {
+            subjects: HashMap::new(),
             capacity,
             cooldown,
             ttl,
@@ -118,17 +123,82 @@ impl<T> Rooms<T> {
         self
     }
     pub fn join(&mut self, room: &str, meta: T) -> Visit {
+        self.admit(room, None, None, HashSet::new(), meta)
+            .unwrap()
+            .0
+    }
+    /// Replace an authenticated subject atomically. A rendezvous reserves a
+    /// second seat until its partner arrives or the first participant leaves.
+    /// The host must notify the displaced transport and authenticate all keys.
+    pub fn join_unique(
+        &mut self,
+        room: &str,
+        subject: &str,
+        rendezvous: Option<&str>,
+        blocked: HashSet<String>,
+        meta: T,
+    ) -> Option<(Visit, Option<Visit>)> {
+        if subject.is_empty() {
+            return None;
+        }
+        self.admit(room, Some(subject), rendezvous, blocked, meta)
+    }
+    fn admit(
+        &mut self,
+        room: &str,
+        subject: Option<&str>,
+        rendezvous: Option<&str>,
+        blocked: HashSet<String>,
+        meta: T,
+    ) -> Option<(Visit, Option<Visit>)> {
+        let old = subject.and_then(|s| self.subjects.get(s)).cloned();
+        let mut preferred = None;
+        let mut available = None;
         let instances = self.rooms.entry(room.into()).or_default();
-        let instance = instances
-            .iter()
-            .filter(|(_, p)| p.len() < self.capacity)
-            .map(|(k, _)| *k)
-            .min()
-            .unwrap_or_else(|| {
-                (0..=instances.len())
-                    .find(|k| !instances.contains_key(k))
-                    .unwrap()
-            });
+        for (&index, peers) in instances.iter() {
+            let mut groups = HashMap::new();
+            let mut count = 0;
+            let mut matching = false;
+            for peer in peers.values() {
+                if subject.is_some() && peer.subject.as_deref() == subject {
+                    continue;
+                }
+                count += 1;
+                if let Some(key) = peer.rendezvous.as_deref() {
+                    *groups.entry(key).or_insert(0usize) += 1;
+                    if Some(key) == rendezvous {
+                        if peer.subject.as_ref().is_some_and(|s| blocked.contains(s))
+                            || subject.is_some_and(|s| peer.blocked.contains(s))
+                        {
+                            return None;
+                        }
+                        matching = true;
+                    }
+                }
+            }
+            let reserved = groups.values().filter(|n| **n == 1).count();
+            if matching {
+                if count >= self.capacity || groups[rendezvous?] >= 2 {
+                    return None;
+                }
+                preferred = Some(index);
+            }
+            if count + reserved + 1 + usize::from(rendezvous.is_some()) <= self.capacity {
+                available = Some(available.map_or(index, |i: usize| i.min(index)));
+            }
+        }
+        if rendezvous.is_some() && self.capacity < 2 {
+            return None;
+        }
+        let instance = preferred.or(available).unwrap_or_else(|| {
+            (0..=instances.len())
+                .find(|k| !instances.contains_key(k))
+                .unwrap()
+        });
+        if let Some(v) = &old {
+            self.leave(v)
+        }
+        let instances = self.rooms.entry(room.into()).or_default();
         let peers = instances.entry(instance).or_default();
         loop {
             self.next = self.next % 16777215 + 1;
@@ -140,6 +210,9 @@ impl<T> Rooms<T> {
         peers.insert(
             id,
             Peer {
+                subject: subject.map(str::to_owned),
+                rendezvous: rendezvous.map(str::to_owned),
+                blocked,
                 meta,
                 pose: None,
                 seq: 0,
@@ -147,16 +220,22 @@ impl<T> Rooms<T> {
                 last: None,
             },
         );
-        Visit {
+        let visit = Visit {
             id,
             room: room.into(),
             instance,
+        };
+        if let Some(s) = subject {
+            self.subjects.insert(s.into(), visit.clone());
         }
+        Some((visit, old))
     }
     pub fn leave(&mut self, v: &Visit) {
         if let Some(instances) = self.rooms.get_mut(&v.room) {
             if let Some(peers) = instances.get_mut(&v.instance) {
-                peers.remove(&v.id);
+                if let Some(s) = peers.remove(&v.id).and_then(|p| p.subject) {
+                    self.subjects.remove(&s);
+                }
                 for peer in peers.values_mut() {
                     if let Some(e) = &mut peer.event {
                         e.to.remove(&v.id);
@@ -171,6 +250,56 @@ impl<T> Rooms<T> {
             }
             if instances.is_empty() {
                 self.rooms.remove(&v.room);
+            }
+        }
+    }
+    pub fn by_subject(&self, subject: &str) -> Option<&Visit> {
+        self.subjects.get(subject)
+    }
+    fn visible(a: &Peer<T>, b: &Peer<T>) -> bool {
+        !a.subject.as_ref().is_some_and(|s| b.blocked.contains(s))
+            && !b.subject.as_ref().is_some_and(|s| a.blocked.contains(s))
+    }
+    pub fn encounter(&self, a: &Visit, b: &Visit) -> Option<(Pose, Pose)> {
+        if a.room != b.room || a.instance != b.instance || a.id == b.id {
+            return None;
+        }
+        let peers = self.rooms.get(&a.room)?.get(&a.instance)?;
+        let (a, b) = (peers.get(&a.id)?, peers.get(&b.id)?);
+        Self::visible(a, b).then_some((a.pose?, b.pose?))
+    }
+    /// Apply a directed block. Visibility is symmetric, and removing one
+    /// direction does not override a block in the opposite direction.
+    pub fn set_block(&mut self, from: &str, to: &str, enabled: bool) {
+        let Some(v) = self.subjects.get(from) else {
+            return;
+        };
+        let peers = self
+            .rooms
+            .get_mut(&v.room)
+            .unwrap()
+            .get_mut(&v.instance)
+            .unwrap();
+        let peer = peers.get_mut(&v.id).unwrap();
+        if !enabled {
+            peer.blocked.remove(to);
+            return;
+        }
+        peer.blocked.insert(to.into());
+        let Some(other) = self
+            .subjects
+            .get(to)
+            .filter(|o| o.room == v.room && o.instance == v.instance)
+        else {
+            return;
+        };
+        for (id, target) in [(v.id, other.id), (other.id, v.id)] {
+            let p = peers.get_mut(&id).unwrap();
+            if p.event.as_ref().is_some_and(|e| e.signal.2 == target) {
+                p.event = None
+            }
+            if let Some(e) = &mut p.event {
+                e.to.remove(&target);
             }
         }
     }
@@ -217,6 +346,13 @@ impl<T> Rooms<T> {
             }
         }
         let Some(a) = action else { return true };
+        if a.target != 0
+            && !peers
+                .get(&a.target)
+                .is_some_and(|p| Self::visible(&peers[&v.id], p))
+        {
+            return true;
+        }
         let mut kind = Kind::Signal;
         let mut ttl = self.ttl;
         if let Some(rules) = &self.pairs {
@@ -332,10 +468,20 @@ impl<T> Rooms<T> {
         peers
             .iter()
             .filter_map(|(&id, p)| {
+                let viewer = &peers[&v.id];
+                if !Self::visible(viewer, p) {
+                    return None;
+                }
                 let event = p
                     .event
                     .as_ref()
                     .filter(|e| e.live(now) && (e.kind == Kind::Hold || e.to.contains(&v.id)))
+                    .filter(|e| {
+                        e.signal.2 == 0
+                            || peers
+                                .get(&e.signal.2)
+                                .is_some_and(|p| Self::visible(viewer, p))
+                    })
                     .map(|e| &e.signal);
                 Some((id, &p.meta, p.pose?, event))
             })
@@ -358,6 +504,36 @@ mod tests {
             serde_json::json!({"pose":[0,0,0,0],"code":code,"target":target,"invite":invite}),
         )
         .unwrap()
+    }
+    #[test]
+    fn exclusive_visits_reserved_seats_and_blocks() {
+        let mut r = Rooms::new(2, Duration::ZERO, Duration::from_secs(2), &["wave"]);
+        let join = |r: &mut Rooms<()>, s: &str, g: Option<&str>| {
+            r.join_unique("room", s, g, HashSet::new(), ()).unwrap()
+        };
+        let (a, _) = join(&mut r, "a", Some("pair"));
+        let (c, _) = join(&mut r, "c", None);
+        let (b, _) = join(&mut r, "b", Some("pair"));
+        assert_eq!(a.instance, b.instance);
+        assert_ne!(a.instance, c.instance);
+        let (new, old) = join(&mut r, "a", Some("pair"));
+        assert_eq!(old, Some(a.clone()));
+        r.leave(&a);
+        let now = Instant::now();
+        assert!(!r.update(&a, Input::Move([0.; 4]), now));
+        for v in [&new, &b, &c] {
+            assert!(r.update(v, Input::Move([0.; 4]), now))
+        }
+        assert!(r.encounter(&new, &b).is_some());
+        assert!(r.encounter(&new, &c).is_none());
+        r.set_block("a", "b", true);
+        assert!(r.encounter(&new, &b).is_none());
+        assert_eq!(r.snapshot(&b, now).len(), 1);
+        r.set_block("b", "a", true);
+        r.set_block("a", "b", false);
+        assert!(r.encounter(&new, &b).is_none());
+        r.set_block("b", "a", false);
+        assert!(r.encounter(&new, &b).is_some());
     }
     #[test]
     fn consent_is_private_single_use_and_bound_to_both_visits() {
