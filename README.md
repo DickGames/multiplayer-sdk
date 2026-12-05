@@ -55,3 +55,14 @@ in the bridging header. Implement the three C callbacks with multiplayer-native
 convert and release, supplying the application's codec. Swift copies each result
 before releasing it. Use MultiplayerSession on the main thread and call ready
 after admission. A disconnect callback can schedule a retry or end the session.
+
+### Transient presence
+
+`multiplayer_server::presence::Rooms<T>` groups visits into bounded instances.
+The host authenticates each visit and supplies metadata, room keys, allowed codes,
+cooldown and lifetime. Always call leave on disconnect. Send a four-number pose
+or an object containing pose, code and target. Zero targets the current instance.
+Directed signals appear only in sender and recipient snapshots. They are transient
+UI cues, not reliable messages. The host controls which metadata is public.
+Use `signalChannel()` from the browser session module to queue a single action,
+encode the next pose and deduplicate snapshot effects. Reset on reconnect.

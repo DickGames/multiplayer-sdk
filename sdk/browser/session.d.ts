@@ -27,3 +27,10 @@ export function peerRoster<Id, Extra extends unknown[], Value>(options: {
   sample(dt: number, visit: (id: Id, pose: Pose, value: Value, goal: Pose) => void): void
   readonly size: number
 }
+export function signalChannel(): {
+  queue(code: string, target?: number): boolean
+  packet<T>(pose: T): T | {pose: T, code: string, target: number}
+  receive(id: number, signal: readonly [number,string,number] | null): boolean
+  remove(id: number): void
+  reset(): void
+}

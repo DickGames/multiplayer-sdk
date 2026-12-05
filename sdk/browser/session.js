@@ -105,3 +105,33 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance }) 
   }
   return { sync, move, forEach, sample, get size() { return peers.size } }
 }
+
+// One optional action per movement packet. Sequence numbers are scoped to
+// a sender's visit. A repeated snapshot must not restart a visual effect.
+export function signalChannel() {
+  let pending
+  const seen = new Map()
+  return {
+    queue(code, target = 0) {
+      if (pending || typeof code !== 'string' || !code || !Number.isSafeInteger(target) || target < 0) return false
+      pending = {code, target}
+      return true
+    },
+    packet(pose) {
+      if (!pending) return pose
+      const action = pending
+      pending = undefined
+      return {pose, ...action}
+    },
+    receive(id, signal) {
+      if (!Array.isArray(signal) || !Number.isSafeInteger(signal[0]) || signal[0] <= (seen.get(id) ?? 0)) return false
+      seen.set(id, signal[0])
+      return true
+    },
+    remove(id) {
+      seen.delete(id)
+      if (pending?.target === id) pending = undefined
+    },
+    reset() { pending = undefined; seen.clear() }
+  }
+}
