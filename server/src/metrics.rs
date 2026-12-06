@@ -10,22 +10,23 @@ use std::{
 
 #[derive(Default)]
 pub struct Metrics {
-    step: Samples,
-    delay: Samples,
+    step: DurationSamples,
+    delay: DurationSamples,
     missed: AtomicU64,
     sockets: AtomicU64,
 }
+/// Rolling percentiles in microseconds over the most recent 4096 observations.
 #[derive(Default)]
-struct Samples(Mutex<VecDeque<u64>>);
-impl Samples {
-    fn record(&self, d: Duration) {
+pub struct DurationSamples(Mutex<VecDeque<u64>>);
+impl DurationSamples {
+    pub fn record(&self, d: Duration) {
         let mut ring = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if ring.len() == 4096 {
             ring.pop_front();
         }
         ring.push_back(d.as_micros().min(u64::MAX as u128) as u64);
     }
-    fn percentiles(&self) -> Value {
+    pub fn percentiles(&self) -> Value {
         let mut values: Vec<_> = self
             .0
             .lock()
