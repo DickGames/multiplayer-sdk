@@ -21,3 +21,4 @@ mod varint;
 #[cfg(feature="remote")]
 pub mod remote;
 pub mod checkpoints;
+pub mod read_batch;
