@@ -15,6 +15,9 @@ pub type Pose = [f32; 4];
 pub struct ActionFrame<F, A> {
     pub frame: F,
     pub actions: A,
+    /// One optional sampling preference. Never expands the authorized audience.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -688,7 +691,13 @@ impl<T> Rooms<T> {
                 if d <= radius && peers.get(&id).is_some_and(|p| Self::visible(viewer, p)) {
                     ids.push(id);
                     if id != v.id && d <= g.policy.near && sub.fast_limit().is_some() {
-                        ranked.push((d, id))
+                        let score =
+                            if sub.margin > 0. && sub.sample_interval(id) == Some(Duration::ZERO) {
+                                d - sub.margin
+                            } else {
+                                d
+                            };
+                        ranked.push((score, id))
                     }
                 }
             };
@@ -704,7 +713,7 @@ impl<T> Rooms<T> {
                 }
             }
             if let Some(limit) = sub.fast_limit() {
-                if !sorted && ranked.len() > limit {
+                if ranked.len() > limit && (!sorted || (sub.margin > 0. && !ranked.is_sorted())) {
                     ranked.select_nth_unstable_by(limit, |a, b| {
                         a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
                     });
@@ -758,6 +767,7 @@ impl<T> Rooms<T> {
                 let mut pose = p.pose?;
                 if let Some(g) = grid {
                     let fast = id == v.id
+                        || sub.focused(id)
                         || (distance(viewer.pose?, pose) <= g.policy.near
                             && nearest.as_ref().is_none_or(|set| set.contains(&id)))
                         || event.is_some_and(|s| s.2 == v.id)
@@ -1189,6 +1199,52 @@ mod spatial_tests {
         r.leave(&a);
         r.leave(&b);
         assert!(r.grids.is_empty());
+    }
+    #[test]
+    fn focus_promotes_one_visible_peer_without_granting_membership() {
+        let mut r = world();
+        let t = Instant::now();
+        let a = join(&mut r, "a");
+        let b = join(&mut r, "b");
+        let c = join(&mut r, "c");
+        for (v, x) in [(&a, 0.), (&b, 10.), (&c, 12.)] {
+            r.update(v, Input::Move([x, 0., 0., 0.]), t);
+        }
+        let mut sub = Subscription::with_fast_limit(0);
+        sub.focus(Some(b.id));
+        r.subscribed(&a, t, &mut sub);
+        assert_eq!(sub.sample_interval(b.id), Some(Duration::ZERO));
+        sub.focus(Some(c.id));
+        r.subscribed(&a, t, &mut sub);
+        assert_eq!(sub.sample_interval(b.id), Some(Duration::from_millis(500)));
+        assert_eq!(sub.sample_interval(c.id), Some(Duration::ZERO));
+        r.set_block("a", "c", true);
+        assert_eq!(r.subscribed(&a, t, &mut sub).len(), 2);
+        assert_eq!(sub.sample_interval(c.id), None);
+        r.set_block("a", "c", false);
+        r.subscribed(&a, t, &mut sub);
+        assert_eq!(sub.sample_interval(c.id), Some(Duration::from_millis(500)));
+        r.update(&b, Input::Move([30., 0., 0., 0.]), t);
+        sub.focus(Some(b.id));
+        assert_eq!(r.subscribed(&a, t, &mut sub).len(), 2);
+    }
+    #[test]
+    fn priority_margin_prevents_churn_but_yields_to_a_closer_neighbor() {
+        let mut r = world();
+        let t = Instant::now();
+        let a = join(&mut r, "a");
+        let b = join(&mut r, "b");
+        let c = join(&mut r, "c");
+        r.update(&a, Input::Move([0.; 4]), t);
+        r.update(&b, Input::Move([2., 0., 0., 0.]), t);
+        let mut sub = Subscription::with_fast_limit(1).with_priority_margin(1.);
+        for (x, fast) in [(2.1, b.id), (1.8, b.id), (0.9, c.id)] {
+            r.update(&c, Input::Move([x, 0., 0., 0.]), t);
+            assert_eq!(r.subscribed(&a, t, &mut sub).len(), 3);
+            assert_eq!(sub.sample_interval(fast), Some(Duration::ZERO));
+            let other = if fast == b.id { c.id } else { b.id };
+            assert_eq!(sub.sample_interval(other), Some(Duration::from_millis(500)));
+        }
     }
     #[test]
     fn nearest_budget_keeps_self_and_all_members() {

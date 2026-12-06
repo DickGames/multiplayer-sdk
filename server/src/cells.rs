@@ -116,7 +116,9 @@ pub struct Subscription {
     pub(crate) repaired_selection: bool,
     pub(crate) windows: HashMap<u32, (Instant, Instant, [Pose; 2])>,
     owner: Option<u32>,
+    focus: Option<u32>,
     fast_limit: Option<usize>,
+    pub(crate) margin: f32,
     epoch: Option<Instant>,
     poses: HashMap<u32, (Pose, Instant, Duration)>,
 }
@@ -132,6 +134,14 @@ impl Subscription {
     pub fn sample_interval(&self, id: u32) -> Option<Duration> {
         self.poses.get(&id).map(|p| p.2)
     }
+    /// Request full cadence for one already visible target. Leaving interest
+    /// or losing authorization clears it. This does not grant any action.
+    pub fn focus(&mut self, id: Option<u32>) {
+        self.focus = id;
+    }
+    pub(crate) fn focused(&self, id: u32) -> bool {
+        self.focus == Some(id)
+    }
     /// Timing only for finite pair events authorized in the latest snapshot.
     pub fn pair_window(&self, sender: u32) -> Option<(Instant, Instant, [Pose; 2])> {
         self.windows.get(&sender).copied()
@@ -145,12 +155,22 @@ impl Subscription {
             ..Self::default()
         }
     }
+    /// Prefer previously full-rate neighbors by this distance when ranking
+    /// within the near radius. Never changes visibility or the fast budget.
+    pub fn with_priority_margin(mut self, margin: f32) -> Self {
+        assert!(margin.is_finite() && margin >= 0.);
+        self.margin = margin;
+        self
+    }
     pub(crate) fn fast_limit(&self) -> Option<usize> {
         self.fast_limit
     }
 
     pub(crate) fn bind(&mut self, id: u32) {
         if self.owner != Some(id) {
+            if self.owner.is_some() {
+                self.focus = None;
+            }
             self.poses.clear();
             self.epoch = None;
             self.owner = Some(id);
@@ -160,6 +180,7 @@ impl Subscription {
         self.poses.contains_key(&id)
     }
     pub(crate) fn retain(&mut self, ids: &HashSet<u32>) {
+        self.focus = self.focus.filter(|id| ids.contains(id));
         self.poses.retain(|id, _| ids.contains(id))
     }
     pub(crate) fn sample(&mut self, id: u32, p: Pose, now: Instant, interval: Duration) -> Pose {

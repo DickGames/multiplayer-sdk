@@ -136,7 +136,7 @@ Browser startSnapshotSender samples on its own clock, suppresses unchanged idle 
 
 Use one Subscription::with_fast_limit(n) per receiver to sample the closest n
 nearby peers at full rate. Self and direct interactions bypass the budget.
-Other poses are staggered over far_interval. Membership, privacy and signals
+Use with_priority_margin to stabilize ranking when neighbors repeatedly exchange places. Subscription::focus optionally promotes one visible target, for example the ID from ActionFrame.focus. Clear it when selection closes. It never expands visibility or grants an interaction. Other poses are staggered over far_interval. Membership, privacy and signals
 are evaluated on every snapshot. This bounds routine full-rate pose count,
 not bytes or admission. Large displacements are sent immediately.
 
