@@ -125,42 +125,71 @@ impl Lane {
                 }
             };
         }
-        let rx=pending.get_or_insert_with(||{
-            let (mut tx,rx)=oneshot::channel();
-            let (addr,name,tls,hello)=(self.endpoint.clone(),self.name.clone(),self.connector.0.clone(),self.hello.clone());
-            tokio::spawn(async move{
-                let mut backoff=100;
-                loop{
-                    let dial=async{
-                        let tcp=TcpStream::connect(&addr).await?;
-                        tcp.set_nodelay(true)?;
-                        let mut socket=tls.connect(name.clone(),tcp).await?;
-                        socket.write_all(&hello).await?;
-                        socket.flush().await?;
-                        if socket.read_u8().await?!=1{return Err(io::ErrorKind::InvalidData.into())}
-                        Ok::<_,io::Error>(socket)
-                    };
-                    tokio::select!{
-                        _=tx.closed()=>return,
-                        result=timeout(Duration::from_secs(5),dial)=>{
-                            match result{
-                                Ok(Ok(socket))=>{let _=tx.send(socket);return}
-                                Ok(Err(e)) if backoff==100=>eprintln!("worker link unavailable ({})",e.kind()),
-                                Err(_) if backoff==100=>eprintln!("worker handshake timed out"),
-                                _=>{}
-                            }
-                        }
-                    }
-                    tokio::select!{_=tx.closed()=>return,_=sleep(Duration::from_millis(backoff))=>{}}
-                    backoff=(backoff*2).min(2000);
-                }
-            });
-            rx
-        });
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(dial(
+            tx,
+            self.endpoint.clone(),
+            self.name.clone(),
+            self.connector.0.clone(),
+            self.hello.clone(),
+        ));
+        let rx = pending.insert(rx);
         let result = rx.await;
         *pending = None;
         result.map_err(|_| io::ErrorKind::ConnectionAborted.into())
     }
+}
+
+async fn dial(
+    mut tx: oneshot::Sender<Socket>,
+    addr: String,
+    name: ServerName<'static>,
+    tls: TlsConnector,
+    hello: Arc<Vec<u8>>,
+) {
+    let mut backoff = 100;
+    loop {
+        let attempt = async {
+            let tcp = TcpStream::connect(&addr).await?;
+            tcp.set_nodelay(true)?;
+            let mut socket = tls.connect(name.clone(), tcp).await?;
+            socket.write_all(&hello).await?;
+            socket.flush().await?;
+            if socket.read_u8().await? != 1 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok::<_, io::Error>(socket)
+        };
+        let result = tokio::select! {
+            _=tx.closed()=>return,
+            result=timeout(Duration::from_secs(5),attempt)=>result,
+        };
+        match result {
+            Ok(Ok(socket)) => {
+                let _ = tx.send(socket);
+                return;
+            }
+            Ok(Err(e)) if backoff == 100 => eprintln!("worker link unavailable ({})", e.kind()),
+            Err(_) if backoff == 100 => eprintln!("worker handshake timed out"),
+            _ => {}
+        }
+        tokio::select! {_=tx.closed()=>return,_=sleep(Duration::from_millis(backoff))=>{}}
+        backoff = (backoff * 2).min(2000);
+    }
+}
+
+async fn relay_frame(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
+    let size = reader.read_u32().await? as usize;
+    crate::workers::length(size)?;
+    bytes.resize(size, 0);
+    reader.read_exact(bytes).await?;
+    writer.write_u32(size as u32).await?;
+    writer.write_all(bytes).await?;
+    writer.flush().await
 }
 
 /// Serve a fixed executable and role over mutually authenticated TLS.
@@ -210,25 +239,22 @@ pub async fn serve(
                 .spawn()?;
             socket.write_u8(1).await?;
             socket.flush().await?;
-            let (mut read, mut write) = tokio::io::split(socket);
             let mut input = child.stdin.take().unwrap();
             let mut output = child.stdout.take().unwrap();
-            // Flush each bounded reply explicitly, including on TLS streams.
-            let replies = async {
-                loop {
-                    let size = output.read_u32().await? as usize;
-                    crate::workers::length(size)?;
-                    let mut bytes = vec![0; size];
-                    output.read_exact(&mut bytes).await?;
-                    write.write_u32(size as u32).await?;
-                    write.write_all(&bytes).await?;
-                    write.flush().await?;
+            let mut bytes = Vec::new();
+            // Bound the lifetime of an abandoned connection even if the
+            // network disappears without FIN. No partial request is reused.
+            loop {
+                tokio::select! {
+                    _=child.wait()=>return Ok::<(),io::Error>(()),
+                    sent=timeout(Duration::from_secs(60),relay_frame(&mut socket,&mut input,&mut bytes))=>sent??,
                 }
-                #[allow(unreachable_code)]
-                Ok::<(), io::Error>(())
-            };
-            tokio::select! {_=tokio::io::copy(&mut read,&mut input)=>{},_=replies=>{},_=child.wait()=>{}}
-            Ok::<(), io::Error>(())
+                timeout(
+                    Duration::from_secs(5),
+                    relay_frame(&mut output, &mut socket, &mut bytes),
+                )
+                .await??;
+            }
         });
     }
 }
