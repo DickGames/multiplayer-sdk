@@ -13,3 +13,4 @@ pub mod commands;
 pub mod rows;
 pub mod authority;
 pub mod workers;
+pub mod admission;

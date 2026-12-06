@@ -198,3 +198,11 @@ speculative tick, then the coordinator validates and publishes. Failed
 requests retry locally under a fresh generation. Callbacks must have no
 external effects. The coordinator remains the sole writer and must stay
 alive. This path does not provide recovery from gateway loss.
+
+For restart-safe replay protection, open admission::Admissions once on a
+dedicated persistent local directory. It takes an exclusive owner lock.
+After signature and policy validation consume the opaque 128-bit admission
+ID and expiry on a blocking thread before exposing the visit. Reject on
+storage errors. Lost acknowledgements require fresh credentials. This
+protects one shared directory on a filesystem with durable directory sync
+and advisory locks. Independent disks cannot fence competing coordinators.
