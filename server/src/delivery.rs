@@ -19,10 +19,21 @@ pub struct Delivery {
     id: u64,
     serial: u64,
     local: RowStream,
+    previous: RowStream,
+    discard: bool,
     retry: Option<Instant>,
     remote: bool,
 }
 impl Delivery {
+    /// Call exactly once if the last encoded frame was withheld. The next
+    /// delta must still refer to the last frame that reached the socket.
+    pub fn discard(&mut self) {
+        if self.remote {
+            self.discard = true
+        } else {
+            self.local = std::mem::take(&mut self.previous)
+        }
+    }
     pub fn delegated(&self) -> bool {
         self.remote
     }
@@ -40,11 +51,18 @@ impl Delivery {
             }
             self.serial = self.serial.checked_add(1).ok_or("stream exhausted")?;
             let lane = 1 + (self.id - 1) % pool.count() as u64;
-            let request = serde_json::to_vec(&(self.id, self.serial, column, &rows))
-                .map_err(|_| "invalid rows")?;
+            let request = serde_json::to_vec(&(
+                self.id,
+                self.serial,
+                std::mem::take(&mut self.discard),
+                column,
+                &rows,
+            ))
+            .map_err(|_| "invalid rows")?;
             if let Ok(bytes) = pool.exchange_timed(lane, &request).await {
                 if let Ok(packet) = String::from_utf8(bytes) {
                     self.local = RowStream::default();
+                    self.previous = RowStream::default();
                     self.remote = true;
                     return Ok(packet);
                 }
@@ -56,30 +74,39 @@ impl Delivery {
             self.retry = Some(Instant::now() + Duration::from_secs(1));
         }
         self.remote = false;
-        Ok(self.local.encode_components(rows, column)?.to_string())
+        let (packet, old) = self.local.encode_inner(rows, Some(column))?;
+        self.previous = old;
+        Ok(packet.to_string())
     }
 }
 #[derive(Default)]
 struct Cache {
-    streams: HashMap<u64, (u64, RowStream, usize)>,
+    streams: HashMap<u64, (u64, RowStream, usize, RowStream, usize)>,
     order: VecDeque<(u64, u64)>,
     bytes: usize,
 }
 impl Cache {
     fn reply(&mut self, bytes: &[u8], limit: usize) -> io::Result<Vec<u8>> {
-        let (id, n, column, rows): (u64, u64, usize, Rows) = serde_json::from_slice(bytes)?;
+        let (id, n, discard, column, rows): (u64, u64, bool, usize, Rows) =
+            serde_json::from_slice(bytes)?;
         let mut stream = RowStream::default();
-        if let Some((last, old, size)) = self.streams.remove(&id) {
-            self.bytes -= size;
+        let mut retained = 0;
+        if let Some((last, old, size, prior, prior_size)) = self.streams.remove(&id) {
+            self.bytes -= size + prior_size;
             if last.checked_add(1) == Some(n) {
-                stream = old
+                (stream, retained) = if discard {
+                    (prior, prior_size)
+                } else {
+                    (old, size)
+                }
             }
         }
-        let packet = stream
-            .encode_components(rows, column)
+        let (packet, previous) = stream
+            .encode_inner(rows, Some(column))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        self.bytes += bytes.len();
-        self.streams.insert(id, (n, stream, bytes.len()));
+        self.bytes += bytes.len() + retained;
+        self.streams
+            .insert(id, (n, stream, bytes.len(), previous, retained));
         self.order.push_back((id, n));
         // Bound both serialized baseline weight and stale queue entries.
         while self.bytes > limit || self.order.len() > 8192 {
@@ -89,7 +116,8 @@ impl Cache {
                 .get(&key)
                 .is_some_and(|entry| entry.0 == version)
             {
-                self.bytes -= self.streams.remove(&key).unwrap().2;
+                let entry = self.streams.remove(&key).unwrap();
+                self.bytes -= entry.2 + entry.4;
             }
         }
         Ok(serde_json::to_vec(&packet)?)
@@ -97,16 +125,32 @@ impl Cache {
 }
 pub fn serve() -> io::Result<()> {
     let mut cache = Cache::default();
-    serve_frames(|bytes| cache.reply(bytes, 16 * 1024 * 1024))
+    serve_frames(|bytes| cache.reply(bytes, 64 * 1024 * 1024))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn withheld_frames_never_advance_receiver() {
+        let mut cache = Cache::default();
+        for (n, discard, value) in [
+            (1, false, "visible"),
+            (2, false, "withheld"),
+            (3, true, "also withheld"),
+            (4, true, "visible"),
+        ] {
+            let b = serde_json::to_vec(&(7, n, discard, 1, vec![(1, value)])).unwrap();
+            let p: Value = serde_json::from_slice(&cache.reply(&b, 1000).unwrap()).unwrap();
+            if n == 4 {
+                assert_eq!(p, serde_json::json!({"rev":2,"patch":[]}))
+            }
+        }
+    }
+    #[test]
     fn isolates_recipients_and_resets_on_gap_or_eviction() {
         let mut cache = Cache::default();
         let mut send = |id, n, name: &str, limit| {
-            let b = serde_json::to_vec(&(id, n, 1, vec![(7, name)])).unwrap();
+            let b = serde_json::to_vec(&(id, n, false, 1, vec![(7, name)])).unwrap();
             serde_json::from_slice::<Value>(&cache.reply(&b, limit).unwrap()).unwrap()
         };
         assert_eq!(send(1, 1, "private", 1000)["rows"][0][1], "private");

@@ -11,7 +11,7 @@ impl RowStream {
     /// Column zero is a unique unsigned 32-bit ID. Membership edits precede field patches.
     /// Reordering retained rows or changing their width resets the baseline. Null is an ordinary value.
     pub fn encode(&mut self, rows: Vec<Vec<Value>>) -> Result<Value, &'static str> {
-        self.encode_inner(rows, None)
+        self.encode_inner(rows, None).map(|v| v.0)
     }
     /// Negotiate with the decoder first. A negative column replaces one
     /// component of an existing array using [index, absolute value].
@@ -20,13 +20,13 @@ impl RowStream {
         rows: Vec<Vec<Value>>,
         column: usize,
     ) -> Result<Value, &'static str> {
-        self.encode_inner(rows, Some(column))
+        self.encode_inner(rows, Some(column)).map(|v| v.0)
     }
-    fn encode_inner(
+    pub(crate) fn encode_inner(
         &mut self,
         rows: Vec<Vec<Value>>,
         components: Option<usize>,
-    ) -> Result<Value, &'static str> {
+    ) -> Result<(Value, Self), &'static str> {
         let mut ids = std::collections::HashSet::with_capacity(rows.len());
         for row in &rows {
             let id = row
@@ -129,9 +129,8 @@ impl RowStream {
             }
             packet
         };
-        self.rows = rows;
-        self.revision = revision;
-        Ok(message)
+        let previous = std::mem::replace(self, Self { rows, revision });
+        Ok((message, previous))
     }
 }
 
