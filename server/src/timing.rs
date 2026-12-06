@@ -13,6 +13,7 @@ pub struct TickWindow {
     hz: u32,
     capacity: u32,
     last_ms: u64,
+    last_input_ms: u64,
     credit: u64,
     ack: u64,
 }
@@ -34,6 +35,7 @@ impl TickWindow {
             hz,
             capacity,
             last_ms: now_ms,
+            last_input_ms: now_ms,
             credit: u64::from(initial) * 1000,
             ack: 0,
         }
@@ -41,6 +43,30 @@ impl TickWindow {
     pub fn ack(&self) -> u64 {
         self.ack
     }
+    /// Empty messages and retransmissions cannot postpone the idle deadline.
+    pub fn idle_due(&self, now_ms: u64, grace_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_input_ms) >= grace_ms
+    }
+
+    fn refill(&self, elapsed: u64) -> u64 {
+        self.credit
+            .saturating_add(elapsed.saturating_mul(u64::from(self.hz)))
+            .min(u64::from(self.capacity) * 1000)
+    }
+
+    /// Spend accumulated simulation time on neutral steps. The caller advances
+    /// its motor by the returned count and checkpoints both together. No client
+    /// input was consumed, so its next sequence number remains valid.
+    pub fn take_idle_ticks(&mut self, now_ms: u64) -> Result<u32, TickError> {
+        let elapsed = now_ms
+            .checked_sub(self.last_ms)
+            .ok_or(TickError::ClockReversed)?;
+        let credit = self.refill(elapsed);
+        self.last_ms = now_ms;
+        self.credit = credit % 1000;
+        Ok((credit / 1000) as u32)
+    }
+
     /// Ignore acknowledged overlap and consume only the affordable prefix.
     /// On rejection neither the clock nor the state advances. The callback
     /// must mutate only the supplied candidate, without external side effects.
@@ -65,10 +91,7 @@ impl TickWindow {
             return Err(TickError::Gap);
         }
         let skip = (self.ack + 1 - first).min(inputs.len() as u64) as usize;
-        let credit = self
-            .credit
-            .saturating_add(elapsed.saturating_mul(u64::from(self.hz)))
-            .min(u64::from(self.capacity) * 1000);
+        let credit = self.refill(elapsed);
         let count = (inputs.len() - skip).min((credit / 1000) as usize);
         if count > 0 {
             let mut candidate = state.clone();
@@ -78,6 +101,7 @@ impl TickWindow {
                 }
             }
             *state = candidate;
+            self.last_input_ms = now_ms;
         }
         self.last_ms = now_ms;
         self.credit = credit - count as u64 * 1000;
@@ -105,6 +129,22 @@ mod tests {
         assert_eq!(w.apply(&mut n, 100, 7, &[7], add), Ok(1));
         assert_eq!((w.ack(), n), (7, 28));
         assert_eq!(w.apply(&mut n, 100, 8, &[1], add), Ok(0));
+    }
+    #[test]
+    fn neutral_time_survives_handoff_without_false_ack_or_double_spending() {
+        let mut w = TickWindow::new(60, 30, 1, 0);
+        let mut n = 0;
+        w.apply(&mut n, 0, 1, &[1], add).unwrap();
+        w.apply(&mut n, 290, 1, &[1], add).unwrap();
+        assert!(w.idle_due(300, 300));
+        assert_eq!(w.take_idle_ticks(309), Ok(18));
+        let mut w: TickWindow = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
+        assert_eq!(w.take_idle_ticks(308), Err(TickError::ClockReversed));
+        assert_eq!(w.apply(&mut n, 309, 2, &[2], add), Ok(0));
+        assert_eq!(w.ack(), 1);
+        assert_eq!(w.apply(&mut n, 317, 2, &[2], add), Ok(1));
+        assert!(!w.idle_due(318, 300));
+        assert_eq!(w.take_idle_ticks(u64::MAX), Ok(30));
     }
     #[test]
     fn rejection_rolls_back_and_idle_credit_is_capped() {
