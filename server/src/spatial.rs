@@ -166,13 +166,7 @@ impl Query {
         let lane = 1 + u64::from(self.viewer) % pool.count() as u64;
         let (bytes, ends) = self.wire();
         let reply = pool.exchange_timed(lane, &bytes, &ends).await.ok()?;
-        if reply.len() % 8 != 0 {
-            return None;
-        }
-        let ranked = reply
-            .chunks_exact(8)
-            .map(|b| (word(b), number(&b[4..])))
-            .collect();
+        let ranked = decode(&reply)?;
         Some(Selection {
             query: self,
             ranked,
@@ -198,12 +192,65 @@ fn rank(bytes: &[u8]) -> io::Result<Vec<u8>> {
         })
         .collect::<Vec<_>>();
     ranked.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-    let mut out = Vec::with_capacity(ranked.len() * 8);
-    for (id, d) in ranked {
-        out.extend(id.to_le_bytes());
-        out.extend(d.to_le_bytes())
+    Ok(encode(&ranked))
+}
+
+// Distances are sorted nonnegative finite f32 values. Their bit patterns
+// increase in the same order, so unsigned differences preserve every bit.
+// Signed ID differences also compress ties and consecutive visit IDs.
+fn put(mut n: u32, out: &mut Vec<u8>) {
+    while n >= 128 {
+        out.push(n as u8 | 128);
+        n >>= 7
     }
-    Ok(out)
+    out.push(n as u8)
+}
+fn take(input: &mut &[u8]) -> Option<u32> {
+    let mut n = 0;
+    for shift in (0..=28).step_by(7) {
+        let (&b, tail) = input.split_first()?;
+        *input = tail;
+        if shift == 28 && b > 15 {
+            return None;
+        }
+        n |= u32::from(b & 127) << shift;
+        if b < 128 {
+            return Some(n);
+        }
+    }
+    None
+}
+fn encode(ranked: &[(u32, f32)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ranked.len() * 4);
+    let (mut last, mut bits) = (0, 0);
+    for &(id, d) in ranked {
+        let diff = id.wrapping_sub(last) as i32;
+        put(((diff << 1) ^ (diff >> 31)) as u32, &mut out);
+        put(d.to_bits() - bits, &mut out);
+        last = id;
+        bits = d.to_bits();
+    }
+    out
+}
+fn decode(mut input: &[u8]) -> Option<Vec<(u32, f32)>> {
+    let mut ranked = Vec::with_capacity(input.len() / 2);
+    let (mut last, mut bits) = (0u32, 0u32);
+    while !input.is_empty() {
+        let z = take(&mut input)?;
+        let id = last.wrapping_add((z >> 1) ^ 0u32.wrapping_sub(z & 1));
+        let delta = take(&mut input)?;
+        if delta == 0 && !ranked.is_empty() && id <= last {
+            return None;
+        }
+        bits = bits.checked_add(delta)?;
+        let d = f32::from_bits(bits);
+        if !d.is_finite() || d.is_sign_negative() {
+            return None;
+        }
+        ranked.push((id, d));
+        last = id;
+    }
+    Some(ranked)
 }
 pub fn serve() -> io::Result<()> {
     let mut dict = crate::dictionary::Dictionary::default();
@@ -213,6 +260,25 @@ pub fn serve() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ranking_preserves_float_boundaries_and_wrapping_ids() {
+        let ranks = [
+            (1, 0.),
+            (u32::MAX, 0.),
+            (0x7fff_ffff, f32::from_bits(1)),
+            (7, 48.),
+            (2, f32::from_bits(48f32.to_bits() + 1)),
+            (0, f32::MAX),
+        ];
+        assert_eq!(decode(&encode(&ranks)).unwrap(), ranks);
+        assert_eq!(decode(&[]).unwrap(), vec![]);
+        assert!(decode(&[2]).is_none());
+        assert!(decode(&[2, 0, 0, 0]).is_none());
+        assert!(decode(&[2, 255, 255, 255, 255, 16]).is_none());
+        assert!(decode(&encode(&[(1, f32::INFINITY)])).is_none());
+        let crowd = (1..=300).map(|id| (id, 0.)).collect::<Vec<_>>();
+        assert_eq!(encode(&crowd).len(), 600);
+    }
     #[test]
     fn frozen_cells_share_bytes_and_fence_horizontal_changes() {
         let mut g = Grid::new(Interest {
@@ -237,7 +303,11 @@ mod tests {
         assert_eq!(rx.unpack(&repeated).unwrap(), bytes);
         let reply = rank(&bytes).unwrap();
         assert_eq!(
-            reply.chunks_exact(8).map(word).collect::<Vec<_>>(),
+            decode(&reply)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.0)
+                .collect::<Vec<_>>(),
             [1, 2, 3]
         );
         g.update(2, [1., 2., 0., 3.]);
@@ -245,10 +315,7 @@ mod tests {
             let reply = rank(&query.wire().0).unwrap();
             Selection {
                 query,
-                ranked: reply
-                    .chunks_exact(8)
-                    .map(|b| (word(b), number(&b[4..])))
-                    .collect(),
+                ranked: decode(&reply).unwrap(),
             }
         };
         assert!(!result(q).current(&g, 1, p).unwrap().1);
