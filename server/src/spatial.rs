@@ -72,7 +72,12 @@ impl Grid {
     }
 }
 impl Selection {
-    pub(crate) fn current(self, grid: &Grid, viewer: u32, origin: Pose) -> Option<Vec<(u32, f32)>> {
+    pub(crate) fn current(
+        self,
+        grid: &Grid,
+        viewer: u32,
+        origin: Pose,
+    ) -> Option<(Vec<(u32, f32)>, bool)> {
         let q = self.query;
         if q.viewer != viewer
             || q.origin[0] != origin[0]
@@ -81,14 +86,61 @@ impl Selection {
         {
             return None;
         }
-        let mut live = grid.neighborhood(origin);
-        for (key, bytes) in q.cells {
-            let (k, b) = live.next()?;
-            if k != key || !Arc::ptr_eq(&bytes, &b.freeze()) {
-                return None;
+        let live = grid.query(viewer, origin);
+        if q.cells.len() == live.cells.len()
+            && q.cells
+                .iter()
+                .zip(&live.cells)
+                .all(|((a, x), (b, y))| a == b && Arc::ptr_eq(x, y))
+        {
+            return Some((self.ranked, false));
+        }
+        // Diff only changed buckets. An ID may cross between two dirty cells,
+        // so collect all old positions before consuming the current ones.
+        let mut old = HashMap::new();
+        let mut fresh = Vec::new();
+        let mut unchanged = false;
+        for (key, bytes) in &q.cells {
+            if live
+                .cells
+                .binary_search_by_key(key, |p| p.0)
+                .is_ok_and(|i| Arc::ptr_eq(bytes, &live.cells[i].1))
+            {
+                unchanged = true;
+                continue;
+            }
+            for b in bytes.chunks_exact(12) {
+                old.insert(word(b), &b[4..]);
             }
         }
-        live.next().is_none().then_some(self.ranked)
+        for (key, bytes) in &live.cells {
+            if q.cells
+                .binary_search_by_key(key, |p| p.0)
+                .is_ok_and(|i| Arc::ptr_eq(bytes, &q.cells[i].1))
+            {
+                continue;
+            }
+            for b in bytes.chunks_exact(12) {
+                let id = word(b);
+                if old.get(&id) == Some(&&b[4..]) {
+                    old.remove(&id);
+                    unchanged = true;
+                    continue;
+                }
+                let d = (origin[0] - number(&b[4..])).hypot(origin[2] - number(&b[8..]));
+                if d <= grid.policy.leave {
+                    fresh.push((id, d))
+                }
+            }
+        }
+        if !unchanged {
+            return None;
+        }
+        let mut ranked = self.ranked;
+        ranked.retain(|(id, _)| !old.contains_key(id));
+        ranked.extend(fresh);
+        ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        Some((ranked, true))
     }
 }
 impl Query {
@@ -189,19 +241,28 @@ mod tests {
             [1, 2, 3]
         );
         g.update(2, [1., 2., 0., 3.]);
-        let result = |query| Selection {
-            query,
-            ranked: vec![],
+        let result = |query: Query| {
+            let reply = rank(&query.wire().0).unwrap();
+            Selection {
+                query,
+                ranked: reply
+                    .chunks_exact(8)
+                    .map(|b| (word(b), number(&b[4..])))
+                    .collect(),
+            }
         };
-        assert!(result(q).current(&g, 1, p).is_some());
+        assert!(!result(q).current(&g, 1, p).unwrap().1);
         let q = g.query(1, p);
-        g.update(2, [2., 2., 0., 3.]);
-        assert!(result(q).current(&g, 1, p).is_none());
-        let q = g.query(1, p);
+        g.update(2, [-25., 2., 0., 3.]);
+        g.update(4, [1., 0., 0., 0.]);
         g.update(5, [0., 0., 25., 0.]);
-        assert!(result(q).current(&g, 1, p).is_none());
-        let q = g.query(1, p);
         g.remove(3);
-        assert!(result(q).current(&g, 1, p).is_none());
+        let (fixed, repaired) = result(q).current(&g, 1, p).unwrap();
+        assert!(repaired);
+        assert_eq!(fixed, vec![(1, 0.), (4, 1.), (2, 25.), (5, 25.)]);
+        assert_eq!(fixed, result(g.query(1, p)).ranked);
+        let q = g.query(1, p);
+        g.update(1, [1., 0., 0., 0.]);
+        assert!(result(q).current(&g, 1, [1., 0., 0., 0.]).is_none());
     }
 }

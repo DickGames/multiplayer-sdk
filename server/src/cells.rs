@@ -113,6 +113,7 @@ pub(crate) fn distance(a: Pose, b: Pose) -> f32 {
 #[derive(Default)]
 pub struct Subscription {
     pub(crate) applied_selection: bool,
+    pub(crate) repaired_selection: bool,
     pub(crate) windows: HashMap<u32, (Instant, Instant, [Pose; 2])>,
     owner: Option<u32>,
     fast_limit: Option<usize>,
@@ -123,6 +124,9 @@ impl Subscription {
     /// Whether the last snapshot used a current child geometry result.
     pub fn applied_selection(&self) -> bool {
         self.applied_selection
+    }
+    pub fn repaired_selection(&self) -> bool {
+        self.repaired_selection
     }
     /// Timing only for finite pair events authorized in the latest snapshot.
     pub fn pair_window(&self, sender: u32) -> Option<(Instant, Instant, [Pose; 2])> {

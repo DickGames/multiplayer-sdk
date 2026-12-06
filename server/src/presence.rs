@@ -658,6 +658,7 @@ impl<T> Rooms<T> {
         selection: Option<crate::spatial::Selection>,
     ) -> Vec<(u32, &'a T, Pose, Option<&'a Signal>)> {
         sub.applied_selection = false;
+        sub.repaired_selection = false;
         sub.windows.clear();
         let Some(peers) = self.rooms.get(&v.room).and_then(|r| r.get(&v.instance)) else {
             return vec![];
@@ -674,6 +675,8 @@ impl<T> Rooms<T> {
             };
             let mut ids = Vec::new();
             let ordered = selection.and_then(|s| s.current(g, v.id, origin));
+            sub.repaired_selection = ordered.as_ref().is_some_and(|r| r.1);
+            let ordered = ordered.map(|r| r.0);
             let sorted = ordered.is_some();
             sub.applied_selection = sorted;
             let mut consider = |id: u32, d: f32| {
