@@ -148,3 +148,5 @@ relative clock offset and buffers 75–220 ms according to arrival jitter.
 It holds the last pose on underrun and resets on discontinuities. Authorization
 uses current server state. For temporary interest loss, set signalChannel's
 retainMs above the lifetime of one-shot signals. Reset on reconnect.
+
+Rooms::spatial creates a separate continuous index for each authorized namespace and reclaims it on final departure. Use this constructor when every namespace follows the same spatial policy.

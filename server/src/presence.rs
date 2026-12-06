@@ -80,6 +80,7 @@ pub struct Rooms<T> {
     ttl: Duration,
     codes: HashSet<String>,
     rooms: HashMap<String, HashMap<usize, HashMap<u32, Peer<T>>>>,
+    spatial: Option<Interest>,
     grids: HashMap<String, Grid>,
     next: u32,
     pairs: Option<PairRules>,
@@ -94,15 +95,24 @@ impl<T> Rooms<T> {
             ttl,
             codes: codes.iter().map(|s| s.to_string()).collect(),
             rooms: HashMap::new(),
+            spatial: None,
             grids: HashMap::new(),
             next: 0,
             pairs: None,
         }
     }
+    /// One continuous region per authorized namespace. Empty indexes are
+    /// reclaimed on final departure, including replacement of the last visit.
+    pub fn spatial(policy: Interest, cooldown: Duration, ttl: Duration, codes: &[&str]) -> Self {
+        assert!(policy.valid());
+        let mut rooms = Self::new(usize::MAX, cooldown, ttl, codes);
+        rooms.spatial = Some(policy);
+        rooms
+    }
     /// Opt one authenticated namespace into one continuous space. All other
     /// rooms retain bounded instances. Configure before admitting visitors.
     pub fn with_spatial_world(mut self, room: &str, policy: Interest) -> Self {
-        assert!(!room.is_empty() && !self.rooms.contains_key(room));
+        assert!(self.spatial.is_none() && !room.is_empty() && !self.rooms.contains_key(room));
         self.grids.insert(room.into(), Grid::new(policy));
         self
     }
@@ -178,10 +188,10 @@ impl<T> Rooms<T> {
         let instances = self.rooms.entry(room.into()).or_default();
         // Float-backed clients represent every ID in this range exactly.
         // Do not recycle a stale action target in a live world epoch.
-        if !self.grids.is_empty() && self.next >= 16_777_215 {
+        if (self.spatial.is_some() || !self.grids.is_empty()) && self.next >= 16_777_215 {
             return None;
         }
-        let instance = if self.grids.contains_key(room) {
+        let instance = if self.spatial.is_some() || self.grids.contains_key(room) {
             if let Some(key) = rendezvous {
                 for p in instances.values().flat_map(|peers| peers.values()) {
                     if p.subject.as_deref() == subject && subject.is_some() {
@@ -245,6 +255,11 @@ impl<T> Rooms<T> {
             self.leave(v)
         }
         let instances = self.rooms.entry(room.into()).or_default();
+        if let Some(policy) = self.spatial {
+            self.grids
+                .entry(room.into())
+                .or_insert_with(|| Grid::new(policy));
+        }
         let peers = instances.entry(instance).or_default();
         loop {
             self.next = self.next % 16777215 + 1;
@@ -300,6 +315,9 @@ impl<T> Rooms<T> {
             }
             if instances.is_empty() {
                 self.rooms.remove(&v.room);
+                if self.spatial.is_some() {
+                    self.grids.remove(&v.room);
+                }
             }
         }
     }
@@ -1034,6 +1052,28 @@ mod spatial_tests {
         }
         r.leave(&new);
         assert!(r.rooms.is_empty());
+    }
+    #[test]
+    fn spatial_namespaces_isolate_replacements_and_reclaim_indexes() {
+        let policy = world().grids["public"].policy;
+        let mut r = Rooms::spatial(policy, Duration::ZERO, Duration::ZERO, &[]);
+        let t = Instant::now();
+        let first = join(&mut r, "a");
+        let a = join(&mut r, "a");
+        let b = r
+            .join_unique("district", "b", None, HashSet::new(), ())
+            .unwrap()
+            .0;
+        assert_ne!(first.id, a.id);
+        for v in [&a, &b] {
+            assert!(r.update(v, Input::Move([0.; 4]), t));
+        }
+        assert_eq!(r.grids.len(), 2);
+        assert_eq!(r.snapshot(&a, t).len(), 1);
+        assert_eq!(r.snapshot(&b, t).len(), 1);
+        r.leave(&a);
+        r.leave(&b);
+        assert!(r.grids.is_empty());
     }
     #[test]
     fn nearest_budget_keeps_self_and_all_members() {
