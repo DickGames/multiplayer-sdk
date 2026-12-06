@@ -161,7 +161,14 @@ request bytes before and after dictionary substitution and replyBytes separately
 Pass the server publication time in milliseconds as the second argument to
 peerRoster.sync to interpolate on a shared timeline. The receiver estimates
 relative clock offset and buffers 75–220 ms according to arrival jitter.
-It holds the last pose on underrun and resets on discontinuities. Authorization
+For staggered updates pass Subscription::sample_interval in the row and
+provide sampleIntervalMs(row) to peerRoster. Zero means every publication.
+Repeated slow poses are held samples. The player adds roughly one sampling
+interval minus one publication period to the display delay, bounds catch-up
+and holds on underrun. Teleports reset history. The optional fifth sample
+callback argument gives the interpolated server timeline position.
+Run node sdk/bench/pose-playback.mjs to compare smoothness and age under
+deterministic delivery jitter. An optional path selects a previous JS module. Authorization
 uses current server state. For temporary interest loss, set signalChannel's
 retainMs above the lifetime of one-shot signals. Reset on reconnect.
 

@@ -66,19 +66,20 @@ export function socketSession({ start, disconnected, initialDelay = 500, maxDela
 
 // Keep application objects alive across roster changes. Each row is
 // [stable id, [x,y,z,yaw], ...application metadata].
-export function peerRoster({ create, update, remove, smoothing, snapDistance, clock=()=>performance.now() }) {
+export function peerRoster({ create, update, remove, smoothing, snapDistance, sampleIntervalMs, clock=()=>performance.now() }) {
   // Estimate the server timeline from the fastest recent delivery. Never
   // assume that client and server clocks share an epoch. Hold on underrun.
-  let last, arrival, offset, cursor, jitter=0, delay=100
+  let last, arrival, offset, cursor, sampled, jitter=0, delay=100, period=100
   function timestamp(time){
     const now=clock()
     if(!Number.isFinite(time)||last===undefined||time<=last||time-last>1000||now-arrival>1000){
       for(const peer of peers.values())peer.frames=undefined
       last=Number.isFinite(time)?time:undefined
-      arrival=now;offset=time-now;cursor=-Infinity;jitter=0;delay=100
+      arrival=now;offset=time-now;cursor=-Infinity;sampled=undefined;jitter=0;delay=period=100
       return
     }
     const gap=time-last
+    period+=.1*(gap-period)
     jitter+=0.125*(Math.abs(now-arrival-gap)-jitter)
     delay=Math.max(75,Math.min(220,delay+0.2*(gap+2*jitter-delay)))
     offset=Math.max(time-now,offset-gap*0.002)
@@ -102,9 +103,25 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance, cl
       }
       if(last!==undefined){
         const jump=peer.goal&&Math.hypot(...goal.slice(0,3).map((x,i)=>x-peer.goal[i]))>snapDistance
-        if(!peer.frames||jump)peer.frames=[]
-        peer.frames.push([last,goal])
-        if(peer.frames.length>12)peer.frames.shift()
+        const previousInterval=peer.interval
+        const interval=sampleIntervalMs?.(row)??0
+        peer.interval=Number.isFinite(interval)?Math.max(0,Math.min(1000,interval)):0
+        if(peer.interval>previousInterval)peer.slowing=true
+        if(!peer.frames||jump){peer.frames=[];peer.cursor=undefined;peer.slowing=false}
+        const prior=peer.frames.at(-1)
+        // Publications between slow samples repeat the same coordinates.
+        // Treating them as new keyframes creates a stop followed by a sprint.
+        if(!prior||!peer.interval||goal.some((v,i)=>v!==prior[1][i])){
+          const span=peer.interval||(previousInterval?period:0)
+          if(prior&&span&&last-prior[0]>Math.max(span,previousInterval)+period){
+            // After resting, start the next movement from a recent held pose.
+            const anchor=last-span
+            peer.frames.push([anchor,prior[1]])
+            if(peer.cursor>=prior[0])peer.cursor=anchor
+          }
+          peer.frames.push([last,goal])
+          while(peer.frames.length>24)peer.frames.shift()
+        }
       }
       peer.goal = goal
       update?.(peer.value, row)
@@ -121,16 +138,37 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance, cl
   }
   function sample(dt, visit) {
     const blend = 1 - Math.exp(-Math.max(0, dt) * smoothing)
-    if(last!==undefined)cursor=Math.max(cursor,Math.min(last,clock()+offset-delay))
-    for (const [id, { pose, goal, value, frames }] of peers) {
+    let elapsed=0
+    if(last!==undefined){
+      const now=clock(),target=now+offset-delay
+      elapsed=sampled===undefined?Infinity:Math.max(0,now-sampled)
+      sampled=now
+      // Slew toward a new jitter estimate rather than moving the entire
+      // roster abruptly on each packet. Never run past the latest sample.
+      if(elapsed>500)cursor=Math.min(last,Math.max(cursor,target))
+      else {
+        const step=elapsed+(target-cursor-elapsed)*Math.min(1,elapsed/300)
+        cursor=Math.min(last,cursor+Math.max(.8*elapsed,Math.min(1.2*elapsed,step)))
+      }
+    }
+    for (const [id, peer] of peers) {
+      const {pose,goal,value,frames}=peer
       if(frames?.length){
-        while(frames.length>1&&frames[1][0]<=cursor)frames.shift()
+        const target=cursor-Math.max(0,peer.interval-period)
+        const prior=peer.cursor
+        // Catch up progressively on promotion. A teleport starts a fresh
+        // history. A slow peer may hold its newest pose during an underrun.
+        if(target>=prior||elapsed>500)peer.slowing=false
+        const next=prior===undefined||elapsed>500?target:
+          Math.min(prior+elapsed*2,Math.max(prior+(peer.slowing?elapsed*.5:0),target))
+        const time=peer.cursor=Math.max(frames[0][0],Math.min(frames.at(-1)[0],next))
+        while(frames.length>1&&frames[1][0]<=time)frames.shift()
         const [t,a]=frames[0], [end,b]=frames[1]??frames[0]
-        const f=end===t?0:Math.max(0,Math.min(1,(cursor-t)/(end-t)))
+        const f=end===t?0:Math.max(0,Math.min(1,(time-t)/(end-t)))
         for(let i=0;i<3;i++)pose[i]=a[i]+f*(b[i]-a[i])
         const angle=b[3]-a[3]
         pose[3]=a[3]+f*Math.atan2(Math.sin(angle),Math.cos(angle))
-        visit(id,pose,value,goal)
+        visit(id,pose,value,goal,t+f*(end-t))
         continue
       }
       const distance = Math.hypot(goal[0]-pose[0], goal[1]-pose[1], goal[2]-pose[2])

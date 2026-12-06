@@ -1209,6 +1209,11 @@ mod spatial_tests {
             .map(|r| r.2[3])
             .collect::<Vec<_>>();
         assert_eq!(poses, vec![1., 0., 1.]);
+        assert_eq!(
+            sub.sample_interval(visits[1].id),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(sub.sample_interval(visits[2].id), Some(Duration::ZERO));
         assert!(
             r.subscribed(&visits[0], t + Duration::from_millis(500), &mut sub)
                 .iter()

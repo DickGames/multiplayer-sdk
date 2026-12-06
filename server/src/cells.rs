@@ -118,7 +118,7 @@ pub struct Subscription {
     owner: Option<u32>,
     fast_limit: Option<usize>,
     epoch: Option<Instant>,
-    poses: HashMap<u32, (Pose, Instant)>,
+    poses: HashMap<u32, (Pose, Instant, Duration)>,
 }
 impl Subscription {
     /// Whether the last snapshot used a current child geometry result.
@@ -127,6 +127,10 @@ impl Subscription {
     }
     pub fn repaired_selection(&self) -> bool {
         self.repaired_selection
+    }
+    /// Requested sampling cadence of the latest visible pose. Zero means every publication.
+    pub fn sample_interval(&self, id: u32) -> Option<Duration> {
+        self.poses.get(&id).map(|p| p.2)
     }
     /// Timing only for finite pair events authorized in the latest snapshot.
     pub fn pair_window(&self, sender: u32) -> Option<(Instant, Instant, [Pose; 2])> {
@@ -160,7 +164,8 @@ impl Subscription {
     }
     pub(crate) fn sample(&mut self, id: u32, p: Pose, now: Instant, interval: Duration) -> Pose {
         let epoch = *self.epoch.get_or_insert(now);
-        let entry = self.poses.entry(id).or_insert((p, now));
+        let entry = self.poses.entry(id).or_insert((p, now, interval));
+        entry.2 = interval;
         // Spread slow samples across the interval, including after a mass join.
         // All clients still receive the first pose and discontinuities immediately.
         let period = interval.as_nanos();
@@ -183,7 +188,7 @@ impl Subscription {
                 now.saturating_duration_since(entry.1) >= interval
             })
         {
-            *entry = (p, now);
+            *entry = (p, now, interval);
         }
         entry.0
     }
@@ -219,6 +224,11 @@ mod tests {
             }
             assert!((17..=23).contains(&fresh));
         }
+        assert_eq!(s.sample_interval(1), Some(period));
         assert_eq!(s.sample(1, [20.; 4], t + period, period), [20.; 4]);
+        s.sample(1, [20.; 4], t + period, Duration::ZERO);
+        assert_eq!(s.sample_interval(1), Some(Duration::ZERO));
+        s.retain(&HashSet::new());
+        assert_eq!(s.sample_interval(1), None);
     }
 }

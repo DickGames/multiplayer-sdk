@@ -165,3 +165,46 @@ test('finite pairs wait, seek once per frame, cancel on filtering and resume wit
  tick(rows,1100,()=>true)
  assert.deepEqual(events,['start',0,.25,'stop','start',.75,'stop'])
 })
+
+test('slow samples cross a cell continuously, promote after rest and snap teleports',()=>{
+ let now=0
+ const r=peerRoster({create:()=>null,clock:()=>now,smoothing:17,snapDistance:4,sampleIntervalMs:row=>row[2]})
+ const push=(x,interval=500)=>r.sync([[1,[x,0,0,0],interval]],now+50000)
+ function read(){
+   let result
+   r.sample(.02,(_,p,__,goal,time)=>result=[p[0],goal[0],time])
+   return result
+ }
+ for(now=0;now<=3000;now+=20){
+   if(now%100===0)push(18+2*Math.floor(now/500))
+   const [x,goal,t]=read()
+   if(now>=500){
+     assert.ok(Math.abs(x-(18+(now-500)*.004))<1e-6)
+     assert.equal(t,50000+now-500)
+     assert.ok(x<=goal)
+   }
+ }
+ for(;now<9000;now+=20){if(now%100===0)push(30);read()}
+ push(30.4,0)
+ read()
+ for(now+=20;now<=9300;now+=20){if(now%100===0)push(30.4,0);read()}
+ assert.equal(read()[0],30.4)
+ push(100)
+ assert.equal(read()[0],100)
+ r.sync([],now+50001)
+ assert.equal(r.size,0)
+})
+
+test('ordered bursts cannot replay backward or sprint through a held sample',()=>{
+ let now=0,x=0
+ const r=peerRoster({create:()=>null,clock:()=>now,smoothing:17,snapDistance:4})
+ for(;now<2500;now+=10){
+   const push=t=>r.sync([[1,[t*.004,0,0,0]]],10000+t)
+   if(now===1400)for(let t=1100;t<1400;t+=100)push(t)
+   if(now%100===0&&(now<=1000||now>=1400))push(now)
+   r.sample(.01,(_,p)=>{
+     assert.ok(p[0]>=x-1e-8&&p[0]-x<=.080001)
+     x=p[0]
+   })
+ }
+})
