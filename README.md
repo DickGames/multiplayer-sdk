@@ -157,3 +157,31 @@ end only for visible pairs. Serialize both against the same host epoch as
 receivedMs and serverMs. Connect startSnapshotSender.onSend to serverClock.sent
 and observe each acknowledgement. Feed authorized windows to timedPairs on
 each rendered frame, including an empty map on disconnect.
+
+### Moving a simulation group between workers
+
+The [authority coordinator](server/src/authority.rs) owns one record per
+indivisible group. Keep linked actors, their stable IDs and any active pair
+window in the same checkpoint. Namespace group IDs across restarts. Use a
+single serialized coordinator or a transactional compare-and-swap store.
+Persist its entire record before acknowledging inputs, offers or publications.
+A worker snapshot alone cannot recover allocated fencing generations.
+
+1. Authenticate the worker and bind the worker field to its transport identity.
+   Verify group and generation on every publication, including downstream
+   writes. Never authorize a write from an untrusted packet's owner field.
+2. Sequence accepted inputs once. Apply backpressure on Full. Forward late
+   inputs via the coordinator with their original sequence. Use idempotent
+   effects for any external writes that could be replayed.
+3. Prepare a destination and install the checkpoint read-only. The source
+   continues publishing. Refresh on Behind. Commit at a tick boundary only
+   after the destination confirms the installed revision. Deliver the returned
+   pending suffix before newer commands.
+4. Cancel an abandoned offer or let it expire. After failure recover from the
+   committed record with a fresh generation, even on the original worker.
+   Use coordinator time for deadlines and reverse-transfer cooldowns.
+
+The [process test](server/tests/authority_process.rs) runs two child workers,
+rejects stale state and kills the destination before publication. It restores
+a serialized coordinator and replays pending movement. Transport security,
+durable storage and game-specific checkpoint contents belong to the host.

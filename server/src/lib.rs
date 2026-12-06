@@ -11,3 +11,4 @@ pub mod cells;
 
 pub mod commands;
 pub mod rows;
+pub mod authority;
