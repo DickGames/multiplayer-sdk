@@ -249,3 +249,23 @@ For checkpointed simulation, assign Stream::step owners from 1 through
 Pool::simulation_count() in first endpoint order. Repeating an identical remote
 address adds round-robin connections to that owner. Pool::count() still counts
 physical lanes for dictionary-based exchanges, which require socket affinity.
+
+### Fixed-tick input confirmation
+
+Keep one server `timing::TickWindow` per authenticated visit. Transfer it
+with the simulation checkpoint and use the same monotonic coordinator clock
+across workers. Supply the simulation frequency, maximum burst in ticks,
+initial credit and current milliseconds. Limit transport size before decoding.
+`apply` skips confirmed overlap, rejects gaps, and commits only the prefix
+covered by elapsed time. The simulation callback validates each command and
+mutates only the candidate state. A rejection rolls the entire prefix back.
+Publish the resulting state and `ack()` together. Bind both to the visit and
+discard stale worker generations before publication.
+
+On the browser, keep immutable inputs in `predictionJournal` from the motion
+module. Append before predicting. Send `batch(limit)` in sequence order and
+keep resending outstanding inputs. On a snapshot, `reconcile` starts at the
+confirmed state and replays the unconfirmed tail with a pure step function.
+Ignore snapshots from other visits and order snapshots sharing an ack by
+server revision. If append returns false, stop prediction and resynchronize.
+Use a fresh journal only when starting a new sequence.
