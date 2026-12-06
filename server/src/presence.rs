@@ -756,143 +756,232 @@ impl<T> Rooms<T> {
         now: Instant,
         sub: &mut Subscription,
         selection: Option<crate::spatial::Selection>,
-        mut project: impl FnMut(u32, &'a T, Pose, Option<&'a Signal>, Option<(Pose, Pose)>) -> R,
+        project: impl FnMut(u32, &'a T, Pose, Option<&'a Signal>, Option<(Pose, Pose)>) -> R,
     ) -> Vec<R> {
-        sub.applied_selection = false;
-        sub.repaired_selection = false;
-        sub.windows.clear();
-        let Some(peers) = self.rooms.get(&v.room).and_then(|r| r.get(&v.instance)) else {
-            return vec![];
-        };
-        let Some(viewer) = peers.get(&v.id) else {
-            return vec![];
-        };
-        sub.bind(v.id);
+        match self.capture_with(v, now, selection, |m| m, |e| e) {
+            Some(frame) => frame.project(sub, project),
+            None => {
+                sub.applied_selection = false;
+                sub.repaired_selection = false;
+                sub.windows.clear();
+                Vec::new()
+            }
+        }
+    }
+
+    /// Freeze one viewer's authorized candidates. Clone cheap immutable metadata
+    /// under the room lock, then release it before ranking and sampling. Discard
+    /// the encoded frame if access or visit ownership changed before publication.
+    pub fn capture_selected(
+        &self,
+        v: &Visit,
+        now: Instant,
+        selection: Option<crate::spatial::Selection>,
+    ) -> Option<Captured<T, Signal>>
+    where
+        T: Clone,
+    {
+        self.capture_with(v, now, selection, Clone::clone, Clone::clone)
+    }
+
+    fn capture_with<'a, M, S>(
+        &'a self,
+        v: &Visit,
+        now: Instant,
+        selection: Option<crate::spatial::Selection>,
+        meta: impl Fn(&'a T) -> M,
+        signal: impl Fn(&'a Signal) -> S,
+    ) -> Option<Captured<M, S>> {
+        let peers = self.rooms.get(&v.room)?.get(&v.instance)?;
+        let viewer = peers.get(&v.id)?;
         let grid = self.grids.get(&v.room);
-        let mut ranked = Vec::new();
-        let mut ids = if let Some(g) = grid {
-            let Some(origin) = viewer.pose else {
-                return vec![];
-            };
-            let mut ids = Vec::new();
-            let ordered = selection.and_then(|s| s.current(g, v.id, origin));
-            sub.repaired_selection = ordered.as_ref().is_some_and(|r| r.1);
-            let ordered = ordered.map(|r| r.0);
-            let sorted = ordered.is_some();
-            sub.applied_selection = sorted;
-            let mut consider = |id: u32, d: f32, peer: &Peer<T>| {
-                let radius = if sub.contains(id) {
-                    g.policy.leave
-                } else {
-                    g.policy.enter
-                };
-                if d <= radius && Self::visible(viewer, peer) {
-                    ids.push(id);
-                    if id != v.id && d <= g.policy.near && sub.fast_limit().is_some() {
-                        let score =
-                            if sub.margin > 0. && sub.sample_interval(id) == Some(Duration::ZERO) {
-                                d - sub.margin
-                            } else {
-                                d
-                            };
-                        ranked.push((score, id))
-                    }
-                }
-            };
-            if let Some(order) = ordered {
+        let mut frame = Captured {
+            viewer: v.id,
+            origin: viewer.pose,
+            now,
+            policy: grid.map(|g| g.policy),
+            target: viewer
+                .event
+                .as_ref()
+                .filter(|e| e.live(now))
+                .map(|e| e.signal.2),
+            ordered: false,
+            repaired: false,
+            rows: Vec::new(),
+        };
+        let capture = |id, p: &'a Peer<T>, distance: Option<f32>| {
+            if !Self::visible(viewer, p) {
+                return None;
+            }
+            let event = p
+                .event
+                .as_ref()
+                .filter(|e| {
+                    e.live(now)
+                        && (matches!(e.kind, Kind::Hold | Kind::Pair) || e.to.contains(&v.id))
+                })
+                .map(|e| {
+                    let window = (e.kind == Kind::Pair).then(|| {
+                        (
+                            e.starts,
+                            e.expires.expect("finite pair"),
+                            e.endpoints.expect("accepted endpoints"),
+                        )
+                    });
+                    Box::new((signal(&e.signal), e.signal.2, window))
+                });
+            Some(Candidate {
+                id,
+                meta: meta(&p.meta),
+                pose: p.pose,
+                distance,
+                event,
+            })
+        };
+        if let Some(g) = grid {
+            let origin = viewer.pose?;
+            if let Some((order, repaired)) = selection.and_then(|q| q.current(g, v.id, origin)) {
+                frame.ordered = true;
+                frame.repaired = repaired;
+                frame.rows.reserve(order.len());
                 for (id, d) in order {
-                    if let Some(peer) = peers.get(&id) {
-                        consider(id, d, peer)
+                    if let Some(row) = peers.get(&id).and_then(|p| capture(id, p, Some(d))) {
+                        frame.rows.push(row)
                     }
                 }
             } else {
-                for id in g.candidates(origin) {
-                    let peer = &peers[&id];
-                    if let Some(p) = peer.pose {
-                        consider(id, distance(origin, p), peer)
+                let ids = g.candidates(origin);
+                frame.rows.reserve(ids.len());
+                for id in ids {
+                    if let Some(row) = capture(id, &peers[&id], None) {
+                        frame.rows.push(row)
                     }
                 }
             }
-            if let Some(limit) = sub.fast_limit() {
-                if ranked.len() > limit && (!sorted || (sub.margin > 0. && !ranked.is_sorted())) {
+        } else {
+            frame
+                .rows
+                .extend(peers.iter().filter_map(|(&id, p)| capture(id, p, None)));
+        }
+        Some(frame)
+    }
+}
+
+type Window = (Instant, Instant, [Pose; 2]);
+struct Candidate<M, S> {
+    id: u32,
+    meta: M,
+    pose: Option<Pose>,
+    distance: Option<f32>,
+    event: Option<Box<(S, u32, Option<Window>)>>,
+}
+
+/// One immutable observation, consumed in order by its viewer's subscription.
+pub struct Captured<M, S> {
+    viewer: u32,
+    origin: Option<Pose>,
+    now: Instant,
+    policy: Option<Interest>,
+    target: Option<u32>,
+    ordered: bool,
+    repaired: bool,
+    rows: Vec<Candidate<M, S>>,
+}
+impl<M, S> Captured<M, S> {
+    /// The third argument is the sampled display pose. The final pair contains
+    /// current positions from the same observation, never delayed samples.
+    pub fn project<R>(
+        mut self,
+        sub: &mut Subscription,
+        mut project: impl FnMut(u32, M, Pose, Option<S>, Option<(Pose, Pose)>) -> R,
+    ) -> Vec<R> {
+        sub.bind(self.viewer);
+        sub.applied_selection = self.ordered;
+        sub.repaired_selection = self.repaired;
+        sub.windows.clear();
+        let mut ranked = Vec::new();
+        if let Some(policy) = self.policy {
+            let origin = self.origin.expect("spatial viewer");
+            self.rows.retain_mut(|row| {
+                let Some(pose) = row.pose else { return false };
+                let d = *row.distance.get_or_insert_with(|| distance(origin, pose));
+                let radius = if sub.contains(row.id) {
+                    policy.leave
+                } else {
+                    policy.enter
+                };
+                if !(d <= radius) {
+                    return false;
+                }
+                if row.id != self.viewer && d <= policy.near && sub.fast_limit().is_some() {
+                    let bonus =
+                        if sub.margin > 0. && sub.sample_interval(row.id) == Some(Duration::ZERO) {
+                            sub.margin
+                        } else {
+                            0.
+                        };
+                    ranked.push((d - bonus, row.id));
+                }
+                true
+            });
+        }
+        let nearest = sub
+            .fast_limit()
+            .filter(|&limit| ranked.len() > limit)
+            .map(|limit| {
+                if !self.ordered || (sub.margin > 0. && !ranked.is_sorted()) {
                     ranked.select_nth_unstable_by(limit, |a, b| {
                         a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
                     });
                 }
-            }
-            ids
-        } else {
-            peers
-                .iter()
-                .filter(|(_, p)| Self::visible(viewer, p))
-                .map(|(&id, _)| id)
-                .collect()
-        };
-        ids.sort_unstable();
+                ranked[..limit].iter().map(|p| p.1).collect::<HashSet<_>>()
+            });
+        self.rows.sort_unstable_by_key(|r| r.id);
+        let ids = self.rows.iter().map(|r| r.id).collect::<Vec<_>>();
         sub.retain(&ids);
-        let nearest = sub
-            .fast_limit()
-            .filter(|&limit| ranked.len() > limit)
-            .map(|limit| ranked[..limit].iter().map(|p| p.1).collect::<HashSet<_>>());
-        ids.iter()
-            .copied()
-            .filter_map(|id| {
-                let p = &peers[&id];
-                let event = p
-                    .event
-                    .as_ref()
-                    .filter(|e| {
-                        e.live(now)
-                            && (matches!(e.kind, Kind::Hold | Kind::Pair) || e.to.contains(&v.id))
-                    })
-                    .filter(|e| {
-                        e.signal.2 == 0
-                            || ids.binary_search(&e.signal.2).is_ok()
-                                && peers
-                                    .get(&e.signal.2)
-                                    .is_some_and(|p| Self::visible(viewer, p))
-                    })
-                    .map(|e| {
-                        if e.kind == Kind::Pair {
-                            sub.windows.insert(
-                                id,
-                                (
-                                    e.starts,
-                                    e.expires.expect("finite pair"),
-                                    e.endpoints.expect("accepted endpoints"),
-                                ),
-                            );
-                        }
-                        &e.signal
-                    });
-                let mut pose = p.pose?;
-                if let Some(g) = grid {
-                    let fast = id == v.id
+        self.rows
+            .into_iter()
+            .filter_map(|row| {
+                let id = row.id;
+                let current = row.pose?;
+                let mut partner = false;
+                let event = row.event.and_then(|e| {
+                    let (signal, target, window) = *e;
+                    if target != 0 && ids.binary_search(&target).is_err() {
+                        return None;
+                    }
+                    if let Some(w) = window {
+                        sub.windows.insert(id, w);
+                    }
+                    partner = target == self.viewer;
+                    Some(signal)
+                });
+                let pose = if let Some(policy) = self.policy {
+                    let fast = id == self.viewer
                         || sub.focused(id)
-                        || (distance(viewer.pose?, pose) <= g.policy.near
-                            && nearest.as_ref().is_none_or(|set| set.contains(&id)))
-                        || event.is_some_and(|s| s.2 == v.id)
-                        || viewer
-                            .event
-                            .as_ref()
-                            .is_some_and(|e| e.live(now) && e.signal.2 == id);
-                    pose = sub.sample(
+                        || partner
+                        || self.target == Some(id)
+                        || (row.distance.is_some_and(|d| d <= policy.near)
+                            && nearest.as_ref().is_none_or(|set| set.contains(&id)));
+                    sub.sample(
                         id,
-                        pose,
-                        now,
+                        current,
+                        self.now,
                         if fast {
                             Duration::ZERO
                         } else {
-                            g.policy.far_interval
+                            policy.far_interval
                         },
-                    );
-                }
-                let live = if id == v.id {
+                    )
+                } else {
+                    current
+                };
+                let live = if id == self.viewer {
                     None
                 } else {
-                    viewer.pose.zip(p.pose)
+                    self.origin.zip(Some(current))
                 };
-                Some(project(id, &p.meta, pose, event, live))
+                Some(project(id, row.meta, pose, event, live))
             })
             .collect()
     }
@@ -1357,6 +1446,29 @@ mod spatial_tests {
         r.leave(&a);
         r.leave(&b);
         assert!(r.grids.is_empty());
+    }
+    #[test]
+    fn detached_projection_owns_its_observation_and_next_capture_rechecks_blocks() {
+        let mut r = world();
+        let t = Instant::now();
+        let a = join(&mut r, "a");
+        let b = join(&mut r, "b");
+        r.update(&a, Input::Move([0.; 4]), t);
+        r.update(&b, Input::Move([1., 0., 0., 0.]), t);
+        let frame = r.capture_selected(&a, t, None).unwrap();
+        r.set_block("a", "b", true);
+        let mut sub = Subscription::default();
+        assert_eq!(
+            frame.project(&mut sub, |id, _, _, _, _| id),
+            vec![a.id, b.id]
+        );
+        assert_eq!(
+            r.capture_selected(&a, t, None)
+                .unwrap()
+                .project(&mut sub, |id, _, _, _, _| id),
+            vec![a.id]
+        );
+        assert_eq!(sub.sample_interval(b.id), None);
     }
     #[test]
     fn projection_keeps_live_authorization_separate_from_sampled_pose() {
