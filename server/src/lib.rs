@@ -15,3 +15,4 @@ pub mod authority;
 pub mod workers;
 pub mod admission;
 pub mod delivery;
+mod dictionary;

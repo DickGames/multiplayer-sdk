@@ -89,29 +89,60 @@ pub(crate) fn serve_frames(mut reply: impl FnMut(&[u8]) -> io::Result<Vec<u8>>) 
         writer.flush()?;
     }
 }
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub struct Pool {
+    counters: [AtomicU64; 4],
     program: PathBuf,
     argument: String,
-    lanes: Vec<Mutex<Option<Child>>>,
+    lanes: Vec<Mutex<Option<(Child, crate::dictionary::Dictionary)>>>,
     deadline: Duration,
 }
 impl Pool {
     pub fn new(program: PathBuf, argument: &str, count: usize, deadline: Duration) -> Self {
         Self {
+            counters: Default::default(),
             program,
             argument: argument.into(),
             lanes: (0..count).map(|_| Mutex::new(None)).collect(),
             deadline,
         }
     }
+    /// Aggregate successful request payload sizes and failures. No row content.
+    pub fn take_delivery_stats(&self) -> serde_json::Value {
+        let [raw, packed, timeouts, errors] = self.counters.each_ref().map(|v| v.swap(0, Relaxed));
+        serde_json::json!({"rawBytes":raw,"packedBytes":packed,"timeouts":timeouts,"errors":errors})
+    }
     pub fn count(&self) -> usize {
         self.lanes.len()
     }
-    pub(crate) async fn exchange_timed(&self, worker: u64, bytes: &[u8]) -> io::Result<Vec<u8>> {
-        length(bytes.len())?;
-        timeout(self.deadline, self.exchange(worker, bytes)).await?
+    pub(crate) async fn exchange_timed(
+        &self,
+        worker: u64,
+        bytes: &[u8],
+        ends: &[usize],
+    ) -> io::Result<Vec<u8>> {
+        let result = match length(bytes.len()) {
+            Err(e) => Err(e),
+            Ok(_) => timeout(self.deadline, self.exchange(worker, bytes, Some(ends)))
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+        };
+        if let Err(e) = &result {
+            self.counters[if e.kind() == io::ErrorKind::TimedOut {
+                2
+            } else {
+                3
+            }]
+            .fetch_add(1, Relaxed);
+        }
+        result
     }
-    async fn exchange(&self, worker: u64, bytes: &[u8]) -> io::Result<Vec<u8>> {
+    async fn exchange(
+        &self,
+        worker: u64,
+        bytes: &[u8],
+        ends: Option<&[usize]>,
+    ) -> io::Result<Vec<u8>> {
         let index = usize::try_from(worker)
             .ok()
             .and_then(|i| i.checked_sub(1))
@@ -120,16 +151,22 @@ impl Pool {
         let mut lane = index.lock().await;
         // Take the pipe out of circulation until the full reply arrives.
         // Timeout or cancellation kills the child instead of reusing a partial frame.
-        let mut child = match lane.take() {
+        let (mut child, mut dictionary) = match lane.take() {
             Some(child) => child,
-            None => Command::new(&self.program)
-                .arg(&self.argument)
-                .env_clear()
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?,
+            None => (
+                Command::new(&self.program)
+                    .arg(&self.argument)
+                    .env_clear()
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()?,
+                Default::default(),
+            ),
         };
+        let raw = bytes.len();
+        let packed = ends.map(|e| dictionary.pack(bytes, e));
+        let bytes = packed.as_deref().unwrap_or(bytes);
         let tx = child.stdin.as_mut().unwrap();
         tx.write_u32(length(bytes.len())?).await?;
         tx.write_all(bytes).await?;
@@ -139,7 +176,11 @@ impl Pool {
         length(n)?;
         let mut result = vec![0; n];
         rx.read_exact(&mut result).await?;
-        *lane = Some(child);
+        if ends.is_some() {
+            self.counters[0].fetch_add(raw as u64, Relaxed);
+            self.counters[1].fetch_add(bytes.len() as u64, Relaxed);
+        }
+        *lane = Some((child, dictionary));
         Ok(result)
     }
 }
@@ -201,7 +242,7 @@ impl<S: Clone + Serialize + DeserializeOwned, C: Clone + Serialize> Stream<S, C>
                 input: &input,
             })
             .ok()?;
-            let reply = pool.exchange(candidate.worker, &data).await.ok()?;
+            let reply = pool.exchange(candidate.worker, &data, None).await.ok()?;
             let r: ResultFrame<S, R> = serde_json::from_slice(&reply).ok()?;
             (r.owner == candidate && r.tick == tick && r.sequence == sequence).then_some(r)
         };

@@ -51,15 +51,14 @@ impl Delivery {
             }
             self.serial = self.serial.checked_add(1).ok_or("stream exhausted")?;
             let lane = 1 + (self.id - 1) % pool.count() as u64;
-            let request = serde_json::to_vec(&(
+            let (request, ends) = request(
                 self.id,
                 self.serial,
                 std::mem::take(&mut self.discard),
                 column,
                 &rows,
-            ))
-            .map_err(|_| "invalid rows")?;
-            if let Ok(bytes) = pool.exchange_timed(lane, &request).await {
+            )?;
+            if let Ok(bytes) = pool.exchange_timed(lane, &request, &ends).await {
                 if let Ok(packet) = String::from_utf8(bytes) {
                     self.local = RowStream::default();
                     self.previous = RowStream::default();
@@ -123,9 +122,41 @@ impl Cache {
         Ok(serde_json::to_vec(&packet)?)
     }
 }
+// Only explicitly selected fields travel. References match complete serialized
+// values, including recipient-specific tokens, by exact equality on this pipe.
+fn request(
+    id: u64,
+    n: u64,
+    discard: bool,
+    column: usize,
+    rows: &Rows,
+) -> Result<(Vec<u8>, Vec<usize>), &'static str> {
+    let mut bytes = format!("[{id},{n},{discard},{column},[").into_bytes();
+    let mut ends = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            bytes.push(b',')
+        }
+        bytes.push(b'[');
+        for (j, field) in row.iter().enumerate() {
+            if j > 0 {
+                bytes.push(b',')
+            }
+            let start = bytes.len();
+            serde_json::to_writer(&mut bytes, field).map_err(|_| "invalid field")?;
+            if bytes.len() - start >= 12 {
+                ends.extend([start, bytes.len()]);
+            }
+        }
+        bytes.push(b']');
+    }
+    bytes.extend(b"]]");
+    Ok((bytes, ends))
+}
 pub fn serve() -> io::Result<()> {
+    let mut dict = crate::dictionary::Dictionary::default();
     let mut cache = Cache::default();
-    serve_frames(|bytes| cache.reply(bytes, 64 * 1024 * 1024))
+    serve_frames(|bytes| cache.reply(&dict.unpack(bytes)?, 64 * 1024 * 1024))
 }
 #[cfg(test)]
 mod tests {
