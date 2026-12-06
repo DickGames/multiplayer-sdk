@@ -7,3 +7,5 @@ pub mod runtime;
 pub mod sessions;
 pub mod timing;
 pub mod presence;
+
+pub mod commands;

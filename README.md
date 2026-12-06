@@ -89,3 +89,14 @@ Separation or disconnect also ends it.
 For live display changes, validate the update in the host and edit the active
 visit through `Rooms::metadata_mut`. Later snapshots carry the updated metadata.
 Keep private account fields outside this public projection.
+
+### Ordered room commands
+
+Use `multiplayer_server::commands::CommandStream` per authenticated participant
+for ordered mutations. Supply a fresh server epoch for a new session, start at
+sequence 1 and keep the stream across reconnects. Execute under the room lock.
+Cache domain outcomes including denials. A replay returns the original reply.
+Broadcast effects only on a fresh successful execution. After an expired retry
+or reconnect, send the current authoritative snapshot and cursor. The cache is
+in memory. Rotate the epoch after a restart unless command state and mutations
+were persisted together. Existing transports and wire formats are unchanged.
