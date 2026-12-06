@@ -50,6 +50,27 @@ where
     C: DeserializeOwned,
     R: Serialize,
 {
+    serve_frames(|bytes| {
+        let Step {
+            owner,
+            tick,
+            sequence,
+            mut state,
+            input,
+        }: Step<S, C> = serde_json::from_slice(bytes)?;
+        let result = apply(&mut state, input);
+        let bytes = serde_json::to_vec(&ResultFrame {
+            owner,
+            tick,
+            sequence,
+            state,
+            result,
+        })?;
+        Ok(bytes)
+    })
+}
+
+pub(crate) fn serve_frames(mut reply: impl FnMut(&[u8]) -> io::Result<Vec<u8>>) -> io::Result<()> {
     let mut reader = io::stdin().lock();
     let mut writer = io::stdout().lock();
     loop {
@@ -62,21 +83,7 @@ where
         length(n)?;
         let mut bytes = vec![0; n];
         reader.read_exact(&mut bytes)?;
-        let Step {
-            owner,
-            tick,
-            sequence,
-            mut state,
-            input,
-        }: Step<S, C> = serde_json::from_slice(&bytes)?;
-        let result = apply(&mut state, input);
-        let bytes = serde_json::to_vec(&ResultFrame {
-            owner,
-            tick,
-            sequence,
-            state,
-            result,
-        })?;
+        let bytes = reply(&bytes)?;
         writer.write_all(&length(bytes.len())?.to_be_bytes())?;
         writer.write_all(&bytes)?;
         writer.flush()?;
@@ -99,6 +106,10 @@ impl Pool {
     }
     pub fn count(&self) -> usize {
         self.lanes.len()
+    }
+    pub(crate) async fn exchange_timed(&self, worker: u64, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        length(bytes.len())?;
+        timeout(self.deadline, self.exchange(worker, bytes)).await?
     }
     async fn exchange(&self, worker: u64, bytes: &[u8]) -> io::Result<Vec<u8>> {
         let index = usize::try_from(worker)

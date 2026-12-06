@@ -14,3 +14,4 @@ pub mod rows;
 pub mod authority;
 pub mod workers;
 pub mod admission;
+pub mod delivery;

@@ -1,0 +1,118 @@
+//! Optional per-recipient delta encoding in private child processes.
+//! Supply only authorized rows. Keep one Delivery per ordered socket, tied
+//! to one pool. Drop it on cancelled publication or failed socket write.
+use crate::{
+    rows::RowStream,
+    workers::{Pool, serve_frames},
+};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+type Rows = Vec<Vec<Value>>;
+static NEXT: AtomicU64 = AtomicU64::new(1);
+#[derive(Default)]
+pub struct Delivery {
+    id: u64,
+    serial: u64,
+    local: RowStream,
+    retry: Option<Instant>,
+    remote: bool,
+}
+impl Delivery {
+    pub fn delegated(&self) -> bool {
+        self.remote
+    }
+    pub async fn encode(
+        &mut self,
+        pool: &Pool,
+        rows: Rows,
+        column: usize,
+    ) -> Result<String, &'static str> {
+        if pool.count() > 0 && self.retry.is_none_or(|t| Instant::now() >= t) {
+            if self.id == 0 {
+                self.id = NEXT
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    .map_err(|_| "stream IDs exhausted")?;
+            }
+            self.serial = self.serial.checked_add(1).ok_or("stream exhausted")?;
+            let lane = 1 + (self.id - 1) % pool.count() as u64;
+            let request = serde_json::to_vec(&(self.id, self.serial, column, &rows))
+                .map_err(|_| "invalid rows")?;
+            if let Ok(bytes) = pool.exchange_timed(lane, &request).await {
+                if let Ok(packet) = String::from_utf8(bytes) {
+                    self.local = RowStream::default();
+                    self.remote = true;
+                    return Ok(packet);
+                }
+            }
+            // A lost reply may already have advanced the child baseline.
+            // A fresh ID forces a complete snapshot when delegation resumes.
+            self.id = 0;
+            self.serial = 0;
+            self.retry = Some(Instant::now() + Duration::from_secs(1));
+        }
+        self.remote = false;
+        Ok(self.local.encode_components(rows, column)?.to_string())
+    }
+}
+#[derive(Default)]
+struct Cache {
+    streams: HashMap<u64, (u64, RowStream, usize)>,
+    order: VecDeque<(u64, u64)>,
+    bytes: usize,
+}
+impl Cache {
+    fn reply(&mut self, bytes: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+        let (id, n, column, rows): (u64, u64, usize, Rows) = serde_json::from_slice(bytes)?;
+        let mut stream = RowStream::default();
+        if let Some((last, old, size)) = self.streams.remove(&id) {
+            self.bytes -= size;
+            if last.checked_add(1) == Some(n) {
+                stream = old
+            }
+        }
+        let packet = stream
+            .encode_components(rows, column)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.bytes += bytes.len();
+        self.streams.insert(id, (n, stream, bytes.len()));
+        self.order.push_back((id, n));
+        // Bound both serialized baseline weight and stale queue entries.
+        while self.bytes > limit || self.order.len() > 8192 {
+            let (key, version) = self.order.pop_front().unwrap();
+            if self
+                .streams
+                .get(&key)
+                .is_some_and(|entry| entry.0 == version)
+            {
+                self.bytes -= self.streams.remove(&key).unwrap().2;
+            }
+        }
+        Ok(serde_json::to_vec(&packet)?)
+    }
+}
+pub fn serve() -> io::Result<()> {
+    let mut cache = Cache::default();
+    serve_frames(|bytes| cache.reply(bytes, 16 * 1024 * 1024))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn isolates_recipients_and_resets_on_gap_or_eviction() {
+        let mut cache = Cache::default();
+        let mut send = |id, n, name: &str, limit| {
+            let b = serde_json::to_vec(&(id, n, 1, vec![(7, name)])).unwrap();
+            serde_json::from_slice::<Value>(&cache.reply(&b, limit).unwrap()).unwrap()
+        };
+        assert_eq!(send(1, 1, "private", 1000)["rows"][0][1], "private");
+        assert_eq!(send(2, 1, "public", 1000)["rows"][0][1], "public");
+        assert_eq!(send(1, 2, "private", 1000)["patch"], serde_json::json!([]));
+        assert!(send(2, 3, "public", 0)["rows"].is_array());
+        assert!(send(1, 3, "private", 1000)["rows"].is_array());
+    }
+}
