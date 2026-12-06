@@ -299,3 +299,8 @@ For records made of fixed choices, `catalog::pack` and the browser
 `catalogReader` use one ASCII character per field. Pin the same catalog on both
 ends, including choice order. Validate application permissions and required
 fields separately. Changing a catalog changes its wire contract.
+
+Use `Checkpoints::submit_timed` to distinguish queueing, batch assembly,
+durable persistence and notification. The persistence interval includes
+compaction when needed. Compare the consumer's resume time against the later
+of notification and the start of its await to exclude work that overlapped I/O.

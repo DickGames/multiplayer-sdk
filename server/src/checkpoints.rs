@@ -6,7 +6,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 
@@ -15,7 +15,23 @@ struct Request {
     key: u128,
     write: Value,
     valid: Box<dyn FnOnce() -> bool + Send>,
-    reply: oneshot::Sender<Value>,
+    reply: Reply,
+}
+
+enum Reply {
+    Plain(oneshot::Sender<Value>),
+    Timed(Instant, oneshot::Sender<TimedReceipt>),
+}
+
+/// Monotonic boundaries for one successful ordered operation. A group shares
+/// the same persistence interval. Measure task resumption at the consumer.
+pub struct TimedReceipt {
+    pub value: Option<Vec<u8>>,
+    pub queued: Instant,
+    pub picked: Instant,
+    pub flush_started: Instant,
+    pub durable: Instant,
+    pub notified: Instant,
 }
 #[derive(Clone)]
 pub struct Checkpoints(mpsc::SyncSender<Request>);
@@ -48,6 +64,7 @@ impl Checkpoints {
                         let deadline = std::time::Instant::now() + Duration::from_millis(4);
                         let mut next = Some(first);
                         while let Some(r) = next {
+                            let picked = matches!(r.reply, Reply::Timed(..)).then(Instant::now);
                             if (r.valid)() {
                                 if let Some(value) = r.write {
                                     serde_json::to_writer(&mut bytes, &(r.key, &value))?;
@@ -55,7 +72,7 @@ impl Checkpoints {
                                     lines += 1;
                                     values.insert(r.key, value);
                                 }
-                                replies.push((r.reply, values.get(&r.key).cloned()));
+                                replies.push((r.reply, values.get(&r.key).cloned(), picked));
                             }
                             if replies.len() >= 1024 {
                                 break;
@@ -70,6 +87,8 @@ impl Checkpoints {
                                 .ok()
                             });
                         }
+                        let measured = replies.iter().any(|r| r.2.is_some());
+                        let flush_started = measured.then(Instant::now);
                         if !bytes.is_empty() {
                             if lines > 8192 + 2 * values.len() {
                                 let tmp = dir.join("positions.pending");
@@ -90,8 +109,23 @@ impl Checkpoints {
                                 log.sync_all()?;
                             }
                         }
-                        for (reply, value) in replies {
-                            let _ = reply.send(value);
+                        let durable = measured.then(Instant::now);
+                        for (reply, value, picked) in replies {
+                            match reply {
+                                Reply::Plain(tx) => {
+                                    let _ = tx.send(value);
+                                }
+                                Reply::Timed(queued, tx) => {
+                                    let _ = tx.send(TimedReceipt {
+                                        value,
+                                        queued,
+                                        picked: picked.unwrap(),
+                                        flush_started: flush_started.unwrap(),
+                                        durable: durable.unwrap(),
+                                        notified: Instant::now(),
+                                    });
+                                }
+                            }
                         }
                     }
                     Ok(())
@@ -113,6 +147,26 @@ impl Checkpoints {
         self.submit(key, write, valid)?.await.ok()
     }
 
+    /// Same ordering and failure semantics as submit, with queue, batch,
+    /// persistence and notification boundaries for instrumented consumers.
+    pub fn submit_timed(
+        &self,
+        key: u128,
+        write: Option<Vec<u8>>,
+        valid: impl FnOnce() -> bool + Send + 'static,
+    ) -> Option<oneshot::Receiver<TimedReceipt>> {
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .try_send(Request {
+                key,
+                write,
+                valid: Box::new(valid),
+                reply: Reply::Timed(Instant::now(), tx),
+            })
+            .ok()?;
+        Some(rx)
+    }
+
     /// Enqueue immediately so simulation and encoding can overlap disk I/O.
     /// Await the receipt before acknowledging progress. Dropping a receipt
     /// does not cancel its write. A later receipt covers earlier ordered writes
@@ -129,7 +183,7 @@ impl Checkpoints {
                 key,
                 write,
                 valid: Box::new(valid),
-                reply,
+                reply: Reply::Plain(reply),
             })
             .ok()?;
         Some(receive)
@@ -148,6 +202,25 @@ async fn restart_fences_stale_writer_and_discards_torn_tail() {
         Some(Some(vec![1]))
     );
     assert_eq!(store.access(u128::MAX, Some(vec![2]), || false).await, None);
+    let r = store
+        .submit_timed(u128::MAX, Some(vec![1]), || true)
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(r.value, Some(vec![1]));
+    assert!(
+        r.queued <= r.picked
+            && r.picked <= r.flush_started
+            && r.flush_started <= r.durable
+            && r.durable <= r.notified
+    );
+    assert!(
+        store
+            .submit_timed(1, None, || false)
+            .unwrap()
+            .await
+            .is_err()
+    );
     drop(store);
     let owner = Admissions::wait_for_owner(&dir).unwrap();
     OpenOptions::new()
