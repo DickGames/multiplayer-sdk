@@ -874,7 +874,7 @@ impl<T> Rooms<T> {
             } else {
                 let ids = g.candidates(origin);
                 frame.rows.reserve(ids.len());
-                for id in ids {
+                for &id in ids.iter() {
                     if let Some(row) = capture(id, &peers[&id], None) {
                         frame.rows.push(row)
                     }
@@ -958,7 +958,11 @@ impl<M, S> Captured<M, S> {
                 }
                 ranked[..limit].iter().map(|p| p.1).collect::<HashSet<_>>()
             });
-        self.rows.sort_unstable_by_key(|r| r.id);
+        // Local grid candidates already arrive in stable ID order. Child
+        // selections arrive in distance order and unindexed rooms use a map.
+        if self.ordered || self.policy.is_none() {
+            self.rows.sort_unstable_by_key(|r| r.id);
+        }
         let ids = self.rows.iter().map(|r| r.id).collect::<Vec<_>>();
         sub.retain(&ids);
         self.rows
@@ -1374,7 +1378,8 @@ impl Input {
 fn audience<T>(grid: Option<&Grid>, peers: &HashMap<u32, Peer<T>>, pose: Pose) -> HashSet<u32> {
     if let Some(g) = grid {
         g.candidates(pose)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|id| {
                 peers[id]
                     .pose

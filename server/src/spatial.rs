@@ -15,6 +15,8 @@ use std::{
 pub(crate) struct Bucket {
     points: HashMap<u32, [f32; 2]>,
     frozen: OnceLock<Arc<Vec<u8>>>,
+    // Only membership is shared. Positions and permissions are always live.
+    pub(crate) neighborhood_ids: OnceLock<Vec<u32>>,
 }
 impl Bucket {
     pub fn put(&mut self, id: u32, p: Pose) {

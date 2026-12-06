@@ -80,6 +80,7 @@ impl Grid {
     }
     fn remove_cell(&mut self, id: u32) {
         if let Some(old) = self.positions.remove(&id) {
+            self.invalidate_neighborhood(old);
             let bucket = self.cells.get_mut(&old).unwrap();
             if bucket.remove(id) {
                 self.cells.remove(&old);
@@ -93,22 +94,43 @@ impl Grid {
             return;
         }
         self.remove_cell(id);
+        self.invalidate_neighborhood(next);
         self.cells.entry(next).or_default().put(id, p);
         self.positions.insert(id, next);
     }
-    pub fn candidates(&self, p: Pose) -> Vec<u32> {
-        self.neighborhood(p).flat_map(|(_, b)| b.ids()).collect()
+    fn centers(&self, (x, z): Cell) -> impl Iterator<Item = Cell> + use<> {
+        let n = (f64::from(self.policy.leave) / f64::from(self.policy.cell_size)).ceil() as i32;
+        (x.saturating_sub(n)..=x.saturating_add(n))
+            .flat_map(move |i| (z.saturating_sub(n)..=z.saturating_add(n)).map(move |j| (i, j)))
+    }
+    fn invalidate_neighborhood(&mut self, changed: Cell) {
+        for center in self.centers(changed) {
+            if let Some(bucket) = self.cells.get_mut(&center) {
+                bucket.neighborhood_ids.take();
+            }
+        }
+    }
+    /// Cache sorted IDs only for occupied centers. Queries outside an occupied
+    /// cell cannot grow the cache. Every caller still filters the live audience.
+    pub fn candidates(&self, p: Pose) -> std::borrow::Cow<'_, [u32]> {
+        let collect = || {
+            let mut ids: Vec<_> = self.neighborhood(p).flat_map(|(_, b)| b.ids()).collect();
+            ids.sort_unstable();
+            ids
+        };
+        match self.cells.get(&self.cell(p[0], p[2])) {
+            Some(bucket) => {
+                std::borrow::Cow::Borrowed(bucket.neighborhood_ids.get_or_init(collect))
+            }
+            None => std::borrow::Cow::Owned(collect()),
+        }
     }
     pub(crate) fn neighborhood(
         &self,
         p: Pose,
     ) -> impl Iterator<Item = (Cell, &crate::spatial::Bucket)> {
-        let (x, z) = self.cell(p[0], p[2]);
-        let n = (f64::from(self.policy.leave) / f64::from(self.policy.cell_size)).ceil() as i32;
-        (x.saturating_sub(n)..=x.saturating_add(n)).flat_map(move |i| {
-            (z.saturating_sub(n)..=z.saturating_add(n))
-                .filter_map(move |j| self.cells.get(&(i, j)).map(|b| ((i, j), b)))
-        })
+        self.centers(self.cell(p[0], p[2]))
+            .filter_map(move |cell| self.cells.get(&cell).map(|b| (cell, b)))
     }
 }
 pub(crate) fn distance(a: Pose, b: Pose) -> f32 {
@@ -263,6 +285,32 @@ impl Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn neighborhood_tracks_both_sides_of_crossings_and_removals() {
+        let mut grid = Grid::new(Interest {
+            cell_size: 10.,
+            near: 2.,
+            enter: 5.,
+            leave: 10.,
+            far_interval: Duration::ZERO,
+        });
+        let p = |x| [x, 0., 0., 0.];
+        grid.update(9, p(-1.));
+        grid.update(7, p(25.));
+        grid.update(2, p(1.));
+        assert_eq!(&*grid.candidates(p(-1.)), &[2, 9]);
+        assert_eq!(&*grid.candidates(p(25.)), &[7]);
+        let ptr = grid.candidates(p(-1.)).as_ptr();
+        grid.update(2, p(2.));
+        assert_eq!(grid.candidates(p(-1.)).as_ptr(), ptr);
+        grid.update(2, p(11.));
+        assert_eq!(&*grid.candidates(p(-1.)), &[9]);
+        assert_eq!(&*grid.candidates(p(25.)), &[2, 7]);
+        grid.remove(2);
+        assert_eq!(&*grid.candidates(p(25.)), &[7]);
+        assert_eq!(&*grid.candidates(p(11.)), &[7]);
+    }
+
     #[test]
     fn ranked_targets_never_promote_ineligible_focus_or_drop_tied_neighbors() {
         let mut s = Subscription::with_fast_limit(0);
