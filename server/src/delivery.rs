@@ -402,3 +402,49 @@ async fn retained_publications_preserve_rollback_revocation_and_membership() {
     let packet: Value = serde_json::from_str(&p.encode(1).await.unwrap()).unwrap();
     assert_eq!(packet["rows"], serde_json::json!([[1, "first"]]));
 }
+
+#[tokio::test]
+async fn retained_frames_match_full_rebuild_across_churn_and_withheld_writes() {
+    let pool = Pool::new(Default::default(), "unused", 0, Duration::from_secs(1));
+    let mut full = Delivery::default();
+    let mut sparse = Delivery::default();
+    for tick in 0..120u32 {
+        let mut ids: Vec<_> = (1..=24).filter(|id| (id + tick / 7) % 17 != 0).collect();
+        if tick % 23 == 0 {
+            ids.reverse();
+        }
+        if tick == 65 {
+            ids.clear();
+        }
+        let mut a = full.begin_rows(ids.len());
+        let mut b = sparse.publication(&pool, ids.len());
+        for id in ids {
+            let pose = serde_json::json!([id, if id % 4 == 0 { tick } else { 0 }, 1.5]);
+            let token = if (tick / 11 + id) % 5 == 0 {
+                Value::from("allowed")
+            } else {
+                Value::Null
+            };
+            let row = [
+                Field::Owned(id.into()),
+                Field::shared(pose),
+                Field::Owned(token),
+            ];
+            a.push(row.clone());
+            if !b.retain_if(id, |old| old == row) {
+                b.push(row);
+            }
+        }
+        let expected = full.encode_fields(&pool, a.finish(), 1).await.unwrap();
+        let actual = b.encode(1).await.unwrap();
+        assert_eq!(actual, expected, "publication {tick}");
+        if tick % 9 == 3 || tick % 9 == 4 {
+            full.discard();
+            sparse.discard();
+        } else {
+            full.commit();
+            sparse.commit();
+        }
+        assert_eq!(sparse.local.rows, full.local.rows, "baseline {tick}");
+    }
+}
