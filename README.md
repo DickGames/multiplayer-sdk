@@ -180,6 +180,11 @@ transport and one item, or None at EOF. It reserves space before reading,
 drains in order, timestamps arrival and cancels the reader on drop. Bound the
 transport frame size too. Keep rate limits and authoritative time at consumption.
 
+delivery::CaptureQueue bounds concurrent view preparation. Keep one
+CaptureRequest per session, request on a publication tick and select ready
+alongside input. Repeated requests retain the same FIFO reservation. Capture
+the latest state after admission and release the permit after encoding.
+
 delivery::OrderedSlot moves a recipient's write state into one publication job.
 Capture the world view, command acknowledgement and durability receipt together.
 Keep consuming input while Running, coalesce missed ticks and recover the state

@@ -554,3 +554,83 @@ async fn ordered_slot_aborts_on_disconnect_and_propagates_failure() {
     let mut failed = OrderedSlot::<()>::start(&handle, async { None });
     assert_eq!(failed.finish().await, None);
 }
+
+/// Shared admission before capturing recipient views. Each session keeps one
+/// request alive across input polls. Release the permit after encoding, before
+/// waiting for storage or socket writes.
+#[derive(Clone)]
+pub struct CaptureQueue(std::sync::Arc<tokio::sync::Semaphore>);
+
+type Permit = tokio::sync::OwnedSemaphorePermit;
+type Reservation = std::pin::Pin<Box<dyn std::future::Future<Output = Permit> + Send>>;
+
+#[derive(Default)]
+pub struct CaptureRequest(Option<(Instant, Reservation)>);
+
+impl CaptureQueue {
+    pub fn new(limit: usize) -> Self {
+        assert!(limit > 0);
+        Self(std::sync::Arc::new(tokio::sync::Semaphore::new(limit)))
+    }
+
+    /// Repeated ticks coalesce without losing the session's FIFO position.
+    pub fn request(&self, request: &mut CaptureRequest) {
+        request.0.get_or_insert_with(|| {
+            let pool = self.0.clone();
+            let wait: Reservation = Box::pin(async move {
+                pool.acquire_owned().await.expect("private pool stays open")
+            });
+            (Instant::now(), wait)
+        });
+    }
+}
+
+impl CaptureRequest {
+    /// Select alongside input. Pending until requested. Dropping just this
+    /// future preserves the reservation. Dropping the request cancels it.
+    pub async fn ready(&mut self) -> (Permit, Duration) {
+        let Some((start, wait)) = &mut self.0 else {
+            return std::future::pending().await;
+        };
+        let permit = wait.await;
+        let elapsed = start.elapsed();
+        self.0 = None;
+        (permit, elapsed)
+    }
+}
+
+#[tokio::test]
+async fn capture_wait_survives_input_and_coalesces_ticks_in_order() {
+    let pool = CaptureQueue::new(1);
+    let mut first = CaptureRequest::default();
+    let mut next = CaptureRequest::default();
+    pool.request(&mut first);
+    let (held, _) = first.ready().await;
+    pool.request(&mut first);
+    tokio::select! {
+        biased;
+        _ = first.ready() => panic!("over capacity"),
+        _ = std::future::ready(()) => {}
+    }
+    pool.request(&mut next);
+    tokio::select! {
+        biased;
+        _ = next.ready() => panic!("over capacity"),
+        _ = std::future::ready(()) => {}
+    }
+    pool.request(&mut first);
+    drop(held);
+    tokio::select! {
+        biased;
+        _ = next.ready() => panic!("lost FIFO position"),
+        _ = first.ready() => {}
+    }
+    drop(next);
+    pool.request(&mut first);
+    let _ = tokio::time::timeout(Duration::from_secs(1), first.ready()).await.unwrap();
+    tokio::select! {
+        biased;
+        _ = first.ready() => panic!("duplicate tick"),
+        _ = std::future::ready(()) => {}
+    }
+}
