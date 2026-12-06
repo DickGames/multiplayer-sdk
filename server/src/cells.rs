@@ -30,6 +30,7 @@ pub(crate) struct Grid {
     positions: HashMap<u32, Cell>,
     labels: HashMap<u32, String>,
     regions: HashMap<String, HashSet<u32>>,
+    pub(crate) census: std::sync::Arc<()>,
 }
 impl Grid {
     pub fn new(policy: Interest) -> Self {
@@ -40,6 +41,7 @@ impl Grid {
             positions: HashMap::new(),
             labels: HashMap::new(),
             regions: HashMap::new(),
+            census: Default::default(),
         }
     }
     fn cell(&self, x: f32, z: f32) -> Cell {
@@ -48,6 +50,7 @@ impl Grid {
     }
     fn unlabel(&mut self, id: u32) {
         if let Some(label) = self.labels.remove(&id) {
+            self.invalidate_census();
             let members = self.regions.get_mut(&label).unwrap();
             members.remove(&id);
             if members.is_empty() {
@@ -55,11 +58,15 @@ impl Grid {
             }
         }
     }
+    pub(crate) fn invalidate_census(&mut self) {
+        self.census = Default::default();
+    }
     pub fn label(&mut self, id: u32, label: &str) {
         if !self.positions.contains_key(&id) || self.labels.get(&id).is_some_and(|s| s == label) {
             return;
         }
         self.unlabel(id);
+        self.invalidate_census();
         self.labels.insert(id, label.into());
         self.regions.entry(label.into()).or_default().insert(id);
     }
@@ -117,6 +124,7 @@ pub struct Subscription {
     pub(crate) windows: HashMap<u32, (Instant, Instant, [Pose; 2])>,
     owner: Option<u32>,
     members: Vec<u32>,
+    pub(crate) census: Option<(u32, std::sync::Weak<()>, usize)>,
     focus: Option<u32>,
     fast_limit: Option<usize>,
     pub(crate) margin: f32,

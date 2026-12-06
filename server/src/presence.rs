@@ -370,6 +370,25 @@ impl<T> Rooms<T> {
                 .count(),
         ))
     }
+    /// Reuse this viewer's filtered count only while both region membership
+    /// and access policy are unchanged. Movement within a label is irrelevant.
+    pub fn subscribed_region_count(
+        &self,
+        v: &Visit,
+        sub: &mut Subscription,
+    ) -> Option<(&str, usize)> {
+        let grid = self.grids.get(&v.room)?;
+        let (label, _) = grid.region(v.id)?;
+        let version = std::sync::Arc::downgrade(&grid.census);
+        if let Some((id, previous, count)) = &sub.census {
+            if *id == v.id && previous.ptr_eq(&version) {
+                return Some((label, *count));
+            }
+        }
+        let (_, count) = self.region_count(v)?;
+        sub.census = Some((v.id, version, count));
+        Some((label, count))
+    }
     pub fn by_subject(&self, subject: &str) -> Option<&Visit> {
         self.subjects.get(subject)
     }
@@ -397,6 +416,9 @@ impl<T> Rooms<T> {
             .unwrap()
             .get_mut(&v.instance)
             .unwrap();
+        if let Some(grid) = self.grids.get_mut(&v.room) {
+            grid.invalidate_census();
+        }
         let peer = peers.get_mut(&v.id).unwrap();
         if !enabled {
             peer.blocked.remove(to);
@@ -1391,6 +1413,31 @@ mod spatial_tests {
         r.join_unique("public", subject, None, HashSet::new(), ())
             .unwrap()
             .0
+    }
+    #[test]
+    fn cached_region_counts_follow_both_block_directions_and_membership() {
+        let mut r = world();
+        let a = join(&mut r, "a");
+        let b = join(&mut r, "b");
+        let c = join(&mut r, "c");
+        for v in [&a, &b, &c] {
+            r.update(v, Input::Move([0.; 4]), Instant::now());
+            r.set_region(v, "one");
+        }
+        let mut sub = Subscription::default();
+        assert_eq!(r.subscribed_region_count(&a, &mut sub), Some(("one", 3)));
+        r.set_block("b", "a", true);
+        assert_eq!(r.subscribed_region_count(&a, &mut sub), Some(("one", 2)));
+        assert_eq!(r.subscribed_region_count(&c, &mut sub), Some(("one", 3)));
+        r.set_block("a", "b", true);
+        r.set_block("b", "a", false);
+        assert_eq!(r.subscribed_region_count(&a, &mut sub), Some(("one", 2)));
+        r.set_block("a", "b", false);
+        assert_eq!(r.subscribed_region_count(&a, &mut sub), Some(("one", 3)));
+        r.set_region(&b, "two");
+        assert_eq!(r.subscribed_region_count(&a, &mut sub), Some(("one", 2)));
+        r.leave(&c);
+        assert_eq!(r.subscribed_region_count(&a, &mut sub), Some(("one", 1)));
     }
     #[test]
     fn one_space_dense_and_distributed_with_private_region_counts() {
