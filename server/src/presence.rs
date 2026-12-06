@@ -253,6 +253,19 @@ impl<T> Rooms<T> {
             }
         }
     }
+    /// Update host-validated public metadata in place. The next snapshot
+    /// includes the change without resetting movement, actions or visibility.
+    /// A disconnected or replaced visit cannot change its replacement.
+    pub fn metadata_mut(&mut self, visit: &Visit) -> Option<&mut T> {
+        Some(
+            &mut self
+                .rooms
+                .get_mut(&visit.room)?
+                .get_mut(&visit.instance)?
+                .get_mut(&visit.id)?
+                .meta,
+        )
+    }
     pub fn by_subject(&self, subject: &str) -> Option<&Visit> {
         self.subjects.get(subject)
     }
@@ -504,6 +517,23 @@ mod tests {
             serde_json::json!({"pose":[0,0,0,0],"code":code,"target":target,"invite":invite}),
         )
         .unwrap()
+    }
+    #[test]
+    fn metadata_follows_the_live_visit_only() {
+        let mut r = Rooms::new(4, Duration::ZERO, Duration::from_secs(4), &["wave"]);
+        let (a, _) = r.join_unique("x", "a", None, HashSet::new(), 1).unwrap();
+        let b = r.join("x", 2);
+        let now = Instant::now();
+        r.update(&a, act("wave", 0), now);
+        *r.metadata_mut(&a).unwrap() = 3;
+        let rows = r.snapshot(&b, now);
+        assert_eq!(*rows[0].1, 3);
+        assert_eq!(rows[0].3.unwrap().1, "wave");
+        let (new, _) = r.join_unique("x", "a", None, HashSet::new(), 4).unwrap();
+        assert!(r.metadata_mut(&a).is_none());
+        assert_eq!(*r.metadata_mut(&new).unwrap(), 4);
+        r.leave(&new);
+        assert!(r.metadata_mut(&new).is_none());
     }
     #[test]
     fn exclusive_visits_reserved_seats_and_blocks() {

@@ -85,3 +85,7 @@ including those of later arrivals. Render it while present and clear it when
 absent. Either participant can end it with `queue("release", otherId, pairSeq)`,
 using the accepted sequence. Release takes priority over queued actions.
 Separation or disconnect also ends it.
+
+For live display changes, validate the update in the host and edit the active
+visit through `Rooms::metadata_mut`. Later snapshots carry the updated metadata.
+Keep private account fields outside this public projection.
