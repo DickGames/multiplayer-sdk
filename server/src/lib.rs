@@ -23,3 +23,4 @@ pub mod remote;
 pub mod checkpoints;
 pub mod read_batch;
 pub mod catalog;
+pub mod objects;
