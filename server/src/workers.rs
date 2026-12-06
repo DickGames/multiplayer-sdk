@@ -33,7 +33,7 @@ struct ResultFrame<S, R> {
     state: S,
     result: R,
 }
-fn length(n: usize) -> io::Result<u32> {
+pub(crate) fn length(n: usize) -> io::Result<u32> {
     if n > MAX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -90,22 +90,51 @@ pub(crate) fn serve_frames(mut reply: impl FnMut(&[u8]) -> io::Result<Vec<u8>>) 
     }
 }
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+enum Channel {
+    Local(Child),
+    #[cfg(feature = "remote")]
+    Remote(Box<crate::remote::Socket>),
+}
 pub struct Pool {
+    #[cfg(feature = "remote")]
+    remote: Vec<crate::remote::Lane>,
     counters: [AtomicU64; 6],
     program: PathBuf,
     argument: String,
-    lanes: Vec<Mutex<Option<(Child, crate::dictionary::Dictionary)>>>,
+    lanes: Vec<Mutex<Option<(Channel, crate::dictionary::Dictionary)>>>,
     deadline: Duration,
 }
 impl Pool {
     pub fn new(program: PathBuf, argument: &str, count: usize, deadline: Duration) -> Self {
         Self {
+            #[cfg(feature = "remote")]
+            remote: Vec::new(),
             counters: Default::default(),
             program,
             argument: argument.into(),
             lanes: (0..count).map(|_| Mutex::new(None)).collect(),
             deadline,
         }
+    }
+    /// One persistent, mutually authenticated channel per ordered endpoint.
+    #[cfg(feature = "remote")]
+    pub fn remote(
+        endpoints: Vec<String>,
+        connector: crate::remote::Connector,
+        build: [u8; 32],
+        role: &str,
+        deadline: Duration,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !endpoints.is_empty() && endpoints.len() <= 64,
+            "expected 1..64 remote lanes"
+        );
+        let mut pool = Self::new(PathBuf::new(), role, endpoints.len(), deadline);
+        pool.remote = endpoints
+            .into_iter()
+            .map(|addr| crate::remote::Lane::new(addr, connector.clone(), build, role))
+            .collect::<anyhow::Result<_>>()?;
+        Ok(pool)
     }
     /// Aggregate successful request payload sizes and failures. No row content.
     pub fn take_delivery_stats(&self) -> serde_json::Value {
@@ -166,29 +195,56 @@ impl Pool {
         // Timeout or cancellation kills the child instead of reusing a partial frame.
         let (mut child, mut dictionary) = match lane.take() {
             Some(child) => child,
+            #[cfg(feature = "remote")]
+            None if !self.remote.is_empty() => (
+                Channel::Remote(Box::new(self.remote[worker as usize - 1].connect().await?)),
+                Default::default(),
+            ),
             None => (
-                Command::new(&self.program)
-                    .arg(&self.argument)
-                    .env_clear()
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .kill_on_drop(true)
-                    .spawn()?,
+                Channel::Local(
+                    Command::new(&self.program)
+                        .arg(&self.argument)
+                        .env_clear()
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .kill_on_drop(true)
+                        .spawn()?,
+                ),
                 Default::default(),
             ),
         };
         let raw = bytes.len();
         let packed = ends.map(|e| dictionary.pack(bytes, e));
         let bytes = packed.as_deref().unwrap_or(bytes);
-        let tx = child.stdin.as_mut().unwrap();
-        tx.write_u32(length(bytes.len())?).await?;
-        tx.write_all(bytes).await?;
-        tx.flush().await?;
-        let rx = child.stdout.as_mut().unwrap();
-        let n = rx.read_u32().await? as usize;
-        length(n)?;
-        let mut result = vec![0; n];
-        rx.read_exact(&mut result).await?;
+        async fn transfer(
+            mut tx: impl tokio::io::AsyncWrite + Unpin,
+            mut rx: impl tokio::io::AsyncRead + Unpin,
+            bytes: &[u8],
+        ) -> io::Result<Vec<u8>> {
+            tx.write_u32(length(bytes.len())?).await?;
+            tx.write_all(bytes).await?;
+            tx.flush().await?;
+            let n = rx.read_u32().await? as usize;
+            length(n)?;
+            let mut result = vec![0; n];
+            rx.read_exact(&mut result).await?;
+            Ok(result)
+        }
+        let result = match &mut child {
+            Channel::Local(child) => {
+                transfer(
+                    child.stdin.as_mut().unwrap(),
+                    child.stdout.as_mut().unwrap(),
+                    bytes,
+                )
+                .await?
+            }
+            #[cfg(feature = "remote")]
+            Channel::Remote(socket) => {
+                let (rx, tx) = tokio::io::split(socket);
+                transfer(tx, rx, bytes).await?
+            }
+        };
         if ends.is_some() {
             self.counters[0].fetch_add(raw as u64, Relaxed);
             self.counters[1].fetch_add(bytes.len() as u64, Relaxed);

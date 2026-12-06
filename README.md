@@ -227,3 +227,20 @@ ID and expiry on a blocking thread before exposing the visit. Reject on
 storage errors. Lost acknowledgements require fresh credentials. This
 protects one shared directory on a filesystem with durable directory sync
 and advisory locks. Independent disks cannot fence competing coordinators.
+
+### Private compute nodes
+
+Enable the remote feature for workers::Pool::remote and remote::serve. Each
+ordered endpoint replaces one local child lane. Serve one fixed executable
+and argument per listener. Use separate dedicated trust roots for clients
+and servers, short-lived certificates, DNS or IP subject alternative names,
+and private network rules. Anyone with an accepted client certificate can
+use that listener. Never trust a public CA for client admission.
+
+TLS 1.3 authenticates both endpoints. Supply a matching 32-byte deployment
+fingerprint that covers the worker protocol, code and simulation inputs.
+Only a matching role and fingerprint can open a worker pipe. Keep executable
+paths immutable for the listener lifetime. The coordinator retains all
+commit authority. On disconnect discard the entire channel, dictionary and
+partial reply. Reconnection runs in the background across short deadlines.
+Restart processes to rotate trust roots and terminate existing sessions.

@@ -11,3 +11,6 @@ bytes="1"
 serde={version="1",features=["derive"]}
 serde_json="1"
 tokio={version="1",features=["rt","sync","time","macros","process","io-util"]}
+tokio-rustls={version="0.26",default-features=false,features=["ring"],optional=true}
+[features]
+remote=["dep:tokio-rustls","tokio/net"]

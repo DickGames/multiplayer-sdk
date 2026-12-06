@@ -18,3 +18,5 @@ pub mod delivery;
 mod dictionary;
 pub mod spatial;
 mod varint;
+#[cfg(feature="remote")]
+pub mod remote;
