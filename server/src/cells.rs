@@ -151,6 +151,34 @@ impl Subscription {
     pub(crate) fn focused(&self, id: u32) -> bool {
         self.focus == Some(id)
     }
+    /// Select recipients for expensive per-peer data without trimming visibility.
+    /// Supply each eligible ID once with its current score (lower is better).
+    /// An eligible focus is included even outside the budget. Ties prefer lower
+    /// IDs. Returns sorted IDs for binary search. Recompute on every snapshot.
+    pub fn ranked_targets<K: Ord>(
+        &self,
+        limit: usize,
+        eligible: impl IntoIterator<Item = (u32, K)>,
+    ) -> Vec<u32> {
+        let mut best = std::collections::BinaryHeap::new();
+        let mut focus = None;
+        for (id, score) in eligible {
+            if self.focused(id) {
+                focus = Some(id);
+            }
+            let candidate = (score, id);
+            if best.len() < limit {
+                best.push(candidate);
+            } else if best.peek().is_some_and(|last| candidate < *last) {
+                *best.peek_mut().unwrap() = candidate;
+            }
+        }
+        let mut ids: Vec<_> = best.into_iter().map(|(_, id)| id).chain(focus).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// Timing only for finite pair events authorized in the latest snapshot.
     pub fn pair_window(&self, sender: u32) -> Option<(Instant, Instant, [Pose; 2])> {
         self.windows.get(&sender).copied()
@@ -235,6 +263,20 @@ impl Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ranked_targets_never_promote_ineligible_focus_or_drop_tied_neighbors() {
+        let mut s = Subscription::with_fast_limit(0);
+        let rows = [(7, 9), (5, 2), (4, 2), (6, 1)];
+        s.focus(Some(7));
+        assert_eq!(s.ranked_targets(2, rows), [4, 6, 7]);
+        assert_eq!(s.ranked_targets(0, rows), [7]);
+        assert_eq!(s.ranked_targets(2, rows[1..].iter().copied()), [4, 6]);
+        s.focus(Some(4));
+        assert_eq!(s.ranked_targets(2, rows.into_iter().rev()), [4, 6]);
+        s.focus(None);
+        assert!(s.ranked_targets(0, rows).is_empty());
+    }
+
     #[test]
     fn staggered_updates_keep_every_member_and_snap_teleports() {
         let mut s = Subscription::with_fast_limit(0);

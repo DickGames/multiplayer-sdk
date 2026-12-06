@@ -289,3 +289,8 @@ confirmed state and replays the unconfirmed tail with a pure step function.
 Ignore snapshots from other visits and order snapshots sharing an ack by
 server revision. If append returns false, stop prediction and resynchronize.
 Use a fresh journal only when starting a new sequence.
+
+For optional per-peer data, call `Subscription::ranked_targets(limit, eligible)`
+with distinct, currently authorized IDs and application scores. The lowest scores
+win, with one additional slot for an eligible focused peer. This selection leaves
+the visible roster intact. Recompute eligibility from live state each publication.
