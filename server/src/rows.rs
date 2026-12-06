@@ -1,5 +1,6 @@
 //! Per-recipient deltas for ordered JSON rows on a reliable socket.
 //! Filter private fields and audience BEFORE encoding. Drop on failed writes.
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 use std::sync::Arc;
@@ -44,6 +45,45 @@ impl Column for Field {
     fn json(&self) -> &Value {
         self.value()
     }
+}
+
+// Only use the compact path for vector-only edits that round-trip through
+// f32 exactly. Mixed authorization and metadata edits remain atomic JSON rows.
+fn vector_delta(a: &Value, b: &Value, slot: u32, out: &mut Vec<u8>) -> bool {
+    let (Some(x), Some(y)) = (a.as_array(), b.as_array()) else {
+        return false;
+    };
+    if x.len() != y.len() || x.is_empty() || x.len() > 8 {
+        return false;
+    }
+    let mut mask = 0u8;
+    let mut values = [0f32; 8];
+    for (i, (old, new)) in x.iter().zip(y).enumerate() {
+        if old == new {
+            continue;
+        }
+        let Some(n) = new.as_f64() else { return false };
+        let f = n as f32;
+        if f as f64 != n
+            || new.as_u64().is_some_and(|v| v > 9007199254740991)
+            || new.as_i64().is_some_and(|v| v < -9007199254740991)
+        {
+            return false;
+        }
+        mask |= 1 << i;
+        values[i] = f;
+    }
+    if mask == 0 {
+        return false;
+    }
+    crate::varint::put(slot, out);
+    out.push(mask);
+    for (i, f) in values.iter().enumerate() {
+        if mask & (1 << i) != 0 {
+            out.extend(f.to_le_bytes())
+        }
+    }
+    true
 }
 
 pub struct RowStream<F = Value> {
@@ -117,6 +157,8 @@ impl<F> RowStream<F> {
             }
         });
         let mut patches = Vec::new();
+        let mut vectors = Vec::new();
+        let mut next_slot = 0u32;
         if !reset {
             for (index, new) in rows.iter().enumerate() {
                 if old_ids
@@ -133,6 +175,24 @@ impl<F> RowStream<F> {
                 if old[0] != new[0] || old.len() != new.len() {
                     reset = true;
                     break;
+                }
+                if let Some(c) = components.filter(|&c| c > 0 && c < new.len() && rows.len() >= 8) {
+                    if old[c] != new[c]
+                        && old
+                            .iter()
+                            .zip(new)
+                            .enumerate()
+                            .all(|(i, (a, b))| i == c || a == b)
+                        && vector_delta(
+                            old[c].json(),
+                            new[c].json(),
+                            index as u32 - next_slot,
+                            &mut vectors,
+                        )
+                    {
+                        next_slot = index as u32 + 1;
+                        continue;
+                    }
                 }
                 let mut patch = Vec::new();
                 for (column, (a, b)) in old.iter().zip(new).enumerate().skip(1) {
@@ -172,6 +232,9 @@ impl<F> RowStream<F> {
         } else {
             let mut packet = json!({"rev":revision});
             packet["patch"] = Value::Array(patches);
+            if !vectors.is_empty() {
+                packet["vectors"] = json!([components.unwrap(), STANDARD.encode(vectors)]);
+            }
             if changed {
                 packet["remove"] = json!(removed);
                 packet["insert"] = json!(added);
@@ -193,6 +256,25 @@ impl<F> RowStream<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_vectors_preserve_exact_values_and_leave_mixed_edits_in_json() {
+        let mut s = RowStream::default();
+        let mut rows = (0..8)
+            .map(|i| vec![json!(i), json!([0, 0, 0]), json!(true)])
+            .collect::<Vec<_>>();
+        s.encode_components(rows.clone(), 1).unwrap();
+        rows[0][1] = json!([1.5, 0, -2]);
+        rows[2][1] = json!([0, 4, 0]);
+        rows[3][1] = json!([0, 0.1, 0]);
+        rows[4][1] = json!([0, 2, 0]);
+        rows[4][2] = Value::Null;
+        let packet = s.encode_components(rows, 1).unwrap();
+        assert_eq!(packet["vectors"], json!([1, "AAUAAMA/AAAAwAECAACAQA=="]));
+        assert_eq!(
+            packet["patch"],
+            json!([[3, -1, [1, 0.1]], [4, -1, [1, 2], 2, null]])
+        );
+    }
     #[test]
     fn shared_fields_match_owned_values_and_revoke_immediately() {
         let mut s = RowStream::<Field>::default();

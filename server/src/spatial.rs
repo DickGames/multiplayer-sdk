@@ -198,28 +198,7 @@ fn rank(bytes: &[u8]) -> io::Result<Vec<u8>> {
 // Distances are sorted nonnegative finite f32 values. Their bit patterns
 // increase in the same order, so unsigned differences preserve every bit.
 // Signed ID differences also compress ties and consecutive visit IDs.
-fn put(mut n: u32, out: &mut Vec<u8>) {
-    while n >= 128 {
-        out.push(n as u8 | 128);
-        n >>= 7
-    }
-    out.push(n as u8)
-}
-fn take(input: &mut &[u8]) -> Option<u32> {
-    let mut n = 0;
-    for shift in (0..=28).step_by(7) {
-        let (&b, tail) = input.split_first()?;
-        *input = tail;
-        if shift == 28 && b > 15 {
-            return None;
-        }
-        n |= u32::from(b & 127) << shift;
-        if b < 128 {
-            return Some(n);
-        }
-    }
-    None
-}
+use crate::varint::{put, take};
 fn encode(ranked: &[(u32, f32)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ranked.len() * 4);
     let (mut last, mut bits) = (0, 0);

@@ -142,7 +142,21 @@ not bytes or admission. Large displacements are sent immediately.
 
 RowStream::encode_components(rows, column)
 can replace one changed array element with a negative column and [index,value].
-Browser rowStream accepts both formats.
+For snapshots with at least eight rows, vector-only edits with up to eight
+components can share a vectors field [column,base64]. Each record contains an
+unsigned LEB128 gap from the next final slot, a one-byte component mask, and
+little-endian f32 values in ascending bit order. The first gap starts at slot
+zero. Only exactly representable changes enter this stream. Mixed edits stay
+in patch. A slot can appear in only one edit stream. Apply membership first.
+Deploy the matching browser rowStream decoder with the sender.
+
+Delivery::encode_fields accepts owned JSON and immutable Field::shared values.
+Share unchanged metadata across recipients only after filtering access.
+Rooms::spatial_query freezes horizontal cell positions for Query::run on a
+private worker pool running spatial::serve. Release room locks while awaiting
+the query. Pass its optional result to subscribed_selected under a fresh read
+lock. Live access checks still run there. Worker statistics count successful
+request bytes before and after dictionary substitution and replyBytes separately.
 
 Pass the server publication time in milliseconds as the second argument to
 peerRoster.sync to interpolate on a shared timeline. The receiver estimates

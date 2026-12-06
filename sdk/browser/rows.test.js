@@ -46,3 +46,24 @@ test('membership removes old slots, inserts final slots and patches retained pos
    assert.throws(()=>s.read({rev:2,patch:[]}))
  }
 })
+
+test('packed vectors use final slots, preserve old rows and reject malformed edits atomically',()=>{
+ const s=rowStream(),rows=Array.from({length:8},(_,i)=>[i,[0,0,0],true])
+ const reset=()=>s.read({rev:1,rows})
+ const vectors=[1,'AAUAAMA/AAAAwAECAACAQA==']
+ reset()
+ const result=s.read({rev:2,remove:[1],insert:[[7,[9,[0,0,0],true]]],patch:[[4,2,null]],vectors})
+ assert.deepEqual(result[0],[0,[1.5,0,-2],true])
+ assert.deepEqual(result[2],[3,[0,4,0],true])
+ assert.equal(result[4][2],null)
+ assert.deepEqual(rows[0][1],[0,0,0])
+ for(const bad of ['','*','gA==','AA==','AAA=','AAgAAAAA','AAEAAIB/','CAEAAAAA','AAEA']){
+   reset()
+   assert.throws(()=>s.read({rev:2,patch:[],vectors:[1,bad]}))
+   assert.throws(()=>s.read({rev:2,patch:[]}))
+ }
+ reset()
+ assert.throws(()=>s.read({rev:2,patch:[[2,2,null]],vectors}))
+ reset()
+ assert.throws(()=>s.read({rev:2,patch:[],remove:[0],insert:[[0,rows[0]]],vectors}))
+})

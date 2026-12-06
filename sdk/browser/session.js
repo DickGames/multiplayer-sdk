@@ -197,7 +197,7 @@ export function rowStream() {
   function invalid(){reset();throw Error('Invalid row stream or missing baseline')}
   return {reset,read(packet){
     if(!packet||!uint(packet.rev))invalid()
-    if(Array.isArray(packet.rows)&&packet.patch===undefined&&packet.remove===undefined&&packet.insert===undefined){
+    if(Array.isArray(packet.rows)&&packet.vectors===undefined&&packet.patch===undefined&&packet.remove===undefined&&packet.insert===undefined){
       const ids=new Set()
       for(const row of packet.rows){
         if(!Array.isArray(row)||!uint(row[0])||ids.has(row[0]))invalid()
@@ -246,6 +246,42 @@ export function rowStream() {
             row[column]=base.slice()
             row[column][change[0]]=change[1]
           }else row[column]=patch[i+1]
+        }
+      }
+      if(packet.vectors!==undefined){
+        const v=packet.vectors
+        if(!Array.isArray(v)||v.length!==2||!uint(v[0])||!v[0]||typeof v[1]!=='string')invalid()
+        const column=v[0]
+        let raw
+        try{raw=atob(v[1])}catch{invalid()}
+        if(!raw.length)invalid()
+        const bytes=new Uint8Array(raw.length)
+        for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i)
+        const view=new DataView(bytes.buffer)
+        let pos=0,slot=-1,patch=0,insert=0
+        while(pos<bytes.length){
+          let gap=0
+          for(let shift=0;;shift+=7){
+            if(pos>=bytes.length||shift>28)invalid()
+            const b=bytes[pos++]
+            if(shift===28&&b>15)invalid()
+            gap+=(b&127)*2**shift
+            if(b<128)break
+          }
+          slot+=1+gap
+          while(packet.patch[patch]?.[0]<slot)patch++
+          while(packet.insert?.[insert]?.[0]<slot)insert++
+          if(slot>=next.length||packet.patch[patch]?.[0]===slot||packet.insert?.[insert]?.[0]===slot)invalid()
+          const base=next[slot][column],mask=bytes[pos++]
+          if(!Array.isArray(base)||base.length>8||!mask||mask>=2**base.length)invalid()
+          const row=next[slot]=next[slot].slice(),values=row[column]=base.slice()
+          for(let i=0;i<base.length;i++)if(mask&(1<<i)){
+            if(pos+4>bytes.length)invalid()
+            const n=view.getFloat32(pos,true)
+            if(!Number.isFinite(n))invalid()
+            values[i]=n
+            pos+=4
+          }
         }
       }
       rows=next

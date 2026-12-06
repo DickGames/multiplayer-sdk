@@ -5,6 +5,7 @@ version="0.1.0"
 license="MIT"
 publish=false
 [dependencies]
+base64="0.22"
 anyhow="1"
 bytes="1"
 serde={version="1",features=["derive"]}
