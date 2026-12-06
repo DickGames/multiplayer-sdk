@@ -237,7 +237,7 @@ export function rowStream() {
 /** One independent outbound clock per negotiated socket. Sample only when
  * writable so reading an edge-triggered action cannot discard it under load.
  * A null idleKey forces delivery even if two actions encode identically. */
-export function startSnapshotSender(socket, sample, {signal, period=100, heartbeat=1000, highWater=16384}={}) {
+export function startSnapshotSender(socket, sample, {signal, onSend, period=100, heartbeat=1000, highWater=16384}={}) {
   if (![period,heartbeat,highWater].every(Number.isFinite)||period<=0||heartbeat<period||highWater<0)
     throw Error('Invalid snapshot clock')
   let timer, last=-Infinity, key, stopped=false
@@ -253,6 +253,7 @@ export function startSnapshotSender(socket, sample, {signal, period=100, heartbe
       const next=sample(),now=performance.now()
       if(next.idleKey!=null&&next.idleKey===key&&now-last<heartbeat)return
       socket.send(next.data)
+      onSend?.()
       last=now
       key=next.idleKey
     }catch{
@@ -278,5 +279,62 @@ export function nearbySelection(limit,margin=1){
     ordered.sort((a,b)=>a.rank-b.rank||a.distance-b.distance||a.id-b.id)
     previous=new Set(ordered.slice(0,limit).map(x=>x.id))
     return new Set(previous)
+  }
+}
+
+/** Map local monotonic time to the host clock using acknowledged inputs.
+ * Subtract host processing and publication wait before estimating path delay.
+ * A short minimum-RTT window rejects queue spikes. Never rewind playback. */
+export function serverClock(clock=()=>performance.now()){
+  let sequence=0,offset,shown=-Infinity
+  const sent=new Map(),samples=[]
+  return {
+    sent(){
+      sent.set(++sequence,clock())
+      sent.delete(sequence-128)
+    },
+    observe({ack,receivedMs,serverMs}){
+      const now=clock(),start=sent.get(ack)
+      if(!Number.isFinite(serverMs))return
+      if(offset===undefined)offset=serverMs-now
+      if(start===undefined||!Number.isFinite(receivedMs)||receivedMs>serverMs)return
+      sent.delete(ack)
+      const rtt=now-start-(serverMs-receivedMs)
+      if(rtt < -2 || rtt>5000)return
+      samples.push({now,rtt,offset:(receivedMs-start+serverMs-now)/2})
+      while(samples[0].now<now-10000)samples.shift()
+      offset=samples.reduce((a,b)=>b.rtt<a.rtt?b:a).offset
+    },
+    now(){
+      if(offset===undefined)return undefined
+      return shown=Math.max(shown,clock()+offset)
+    }
+  }
+}
+
+/** Reconcile authorized finite actions on every rendered frame. A late
+ * observer seeks to the current phase. Loss of visibility cancels immediately.
+ * Keys are sender IDs, sequences distinguish successive actions. */
+export function timedPairs({start,seek,stop}){
+  const active=new Map()
+  return (windows,now,visible)=>{
+    for(const [id,old] of active){
+      const next=windows.get(id)
+      if(next?.seq===old.seq&&next.to===old.to&&visible(id,old.to)&&now<old.end)continue
+      stop(id,old)
+      active.delete(id)
+    }
+    let pending=false
+    for(const [id,w] of windows){
+      if(!visible(id,w.to)||!Number.isFinite(now)||!(w.end>w.begin)||now>=w.end)continue
+      pending=true
+      if(now<w.begin)continue
+      if(!active.has(id)){
+        if(!start(id,w))continue
+        active.set(id,w)
+      }
+      seek(id,w,(now-w.begin)/(w.end-w.begin))
+    }
+    return pending
   }
 }

@@ -150,3 +150,10 @@ uses current server state. For temporary interest loss, set signalChannel's
 retainMs above the lifetime of one-shot signals. Reset on reconnect.
 
 Rooms::spatial creates a separate continuous index for each authorized namespace and reclaims it on final departure. Use this constructor when every namespace follows the same spatial policy.
+
+Finite pair actions can reserve a delivery lead with with_pair_lead. After
+subscribed, Subscription::pair_window exposes the original monotonic start and
+end only for visible pairs. Serialize both against the same host epoch as
+receivedMs and serverMs. Connect startSnapshotSender.onSend to serverClock.sent
+and observe each acknowledgement. Feed authorized windows to timedPairs on
+each rendered frame, including an empty map on disconnect.

@@ -42,6 +42,18 @@ export function rowStream(): {
   read(packet: unknown): readonly (readonly unknown[])[]
 }
 export function startSnapshotSender(socket: WebSocket, sample:()=>{data:string,idleKey?:string|null},
-  options?:{signal?:AbortSignal,period?:number,heartbeat?:number,highWater?:number}):()=>void
+  options?:{signal?:AbortSignal,onSend?:()=>void,period?:number,heartbeat?:number,highWater?:number}):()=>void
 export function nearbySelection(limit:number,margin?:number):
   (rows:[number,number][],priority?:number[])=>Set<number>
+
+export function serverClock(clock?:()=>number): {
+  sent():void
+  observe(packet:{ack:number,receivedMs:number,serverMs:number}):void
+  now():number|undefined
+}
+interface PairWindow {seq:number,to:number,action:string,begin:number,end:number}
+export function timedPairs(callbacks:{
+  start(id:number,window:PairWindow):boolean
+  seek(id:number,window:PairWindow,phase:number):void
+  stop(id:number,window:PairWindow):void
+}):(windows:Map<number,PairWindow>,now:number|undefined,visible:(from:number,to:number)=>boolean)=>boolean

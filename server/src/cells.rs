@@ -111,12 +111,18 @@ pub(crate) fn distance(a: Pose, b: Pose) -> f32 {
 /// must always re-evaluate authorization, actions and encounter proofs live.
 #[derive(Default)]
 pub struct Subscription {
+    pub(crate) windows: HashMap<u32, (Instant, Instant)>,
     owner: Option<u32>,
     fast_limit: Option<usize>,
     epoch: Option<Instant>,
     poses: HashMap<u32, (Pose, Instant)>,
 }
 impl Subscription {
+    /// Timing only for finite pair events authorized in the latest snapshot.
+    pub fn pair_window(&self, sender: u32) -> Option<(Instant, Instant)> {
+        self.windows.get(&sender).copied()
+    }
+
     /// Limit full-rate nearby poses per viewer. Self and interaction partners
     /// bypass the limit. Membership and social events are never throttled.
     pub fn with_fast_limit(limit: usize) -> Self {

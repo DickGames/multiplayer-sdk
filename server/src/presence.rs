@@ -34,6 +34,7 @@ pub enum Input {
 #[derive(Clone, Serialize, Debug, PartialEq)]
 pub struct Signal(pub u64, pub String, pub u32);
 struct PairRules {
+    lead: Duration,
     invite_ttl: Duration,
     lifetimes: HashMap<String, Option<Duration>>,
     near: fn(Pose, Pose) -> bool,
@@ -46,6 +47,7 @@ enum Kind {
     Hold,
 }
 struct Event {
+    starts: Instant,
     signal: Signal,
     expires: Option<Instant>,
     kind: Kind,
@@ -134,6 +136,7 @@ impl<T> Rooms<T> {
                 .all(|c| !c.is_empty() && !reserved(c) && !self.codes.contains(*c))
         );
         self.pairs = Some(PairRules {
+            lead: Duration::ZERO,
             lifetimes: codes
                 .iter()
                 .map(|c| (c.to_string(), Some(pair_ttl)))
@@ -141,6 +144,12 @@ impl<T> Rooms<T> {
             invite_ttl,
             near,
         });
+        self
+    }
+    /// Reserve delivery time before finite animations begin. Consent and
+    /// cancellation are effective immediately, including during this lead.
+    pub fn with_pair_lead(mut self, lead: Duration) -> Self {
+        self.pairs.as_mut().expect("configure pairs first").lead = lead;
         self
     }
     /// Override the accepted lifetime for a configured pair code. None keeps
@@ -446,7 +455,7 @@ impl<T> Rooms<T> {
                     let p = peers.get(&id)?;
                     let e = p.event.as_ref()?;
                     if !e.live(now)
-                        || !matches!(e.kind, Kind::Invite | Kind::Hold)
+                        || !matches!(e.kind, Kind::Invite | Kind::Hold | Kind::Pair)
                         || (id != v.id && e.signal.2 != v.id)
                     {
                         return None;
@@ -526,18 +535,24 @@ impl<T> Rooms<T> {
                 }
                 let lifetime = rules.lifetimes[&e.signal.1];
                 let code = format!("pair:{}", e.signal.1);
-                let to = audience(self.grids.get(&v.room), peers, pose);
+                let to = HashSet::new();
                 peers.get_mut(&v.id).unwrap().event = None;
                 let sender = peers.get_mut(&a.target).unwrap();
                 sender.seq += 1;
+                let starts = if lifetime.is_some() {
+                    now + rules.lead
+                } else {
+                    now
+                };
                 sender.event = Some(Event {
+                    starts,
                     signal: Signal(sender.seq, code, v.id),
                     kind: if lifetime.is_none() {
                         Kind::Hold
                     } else {
                         Kind::Pair
                     },
-                    expires: lifetime.map(|d| now + d),
+                    expires: lifetime.map(|d| starts + d),
                     to,
                 });
                 return true;
@@ -589,6 +604,7 @@ impl<T> Rooms<T> {
         peer.seq += 1;
         peer.last = Some(now);
         peer.event = Some(Event {
+            starts: now,
             signal: Signal(peer.seq, a.code, a.target),
             expires: Some(now + ttl),
             kind,
@@ -610,6 +626,7 @@ impl<T> Rooms<T> {
         now: Instant,
         sub: &mut Subscription,
     ) -> Vec<(u32, &'a T, Pose, Option<&'a Signal>)> {
+        sub.windows.clear();
         let Some(peers) = self.rooms.get(&v.room).and_then(|r| r.get(&v.instance)) else {
             return vec![];
         };
@@ -672,7 +689,10 @@ impl<T> Rooms<T> {
                 let event = p
                     .event
                     .as_ref()
-                    .filter(|e| e.live(now) && (e.kind == Kind::Hold || e.to.contains(&v.id)))
+                    .filter(|e| {
+                        e.live(now)
+                            && (matches!(e.kind, Kind::Hold | Kind::Pair) || e.to.contains(&v.id))
+                    })
                     .filter(|e| {
                         e.signal.2 == 0
                             || visible.contains(&e.signal.2)
@@ -680,7 +700,13 @@ impl<T> Rooms<T> {
                                     .get(&e.signal.2)
                                     .is_some_and(|p| Self::visible(viewer, p))
                     })
-                    .map(|e| &e.signal);
+                    .map(|e| {
+                        if e.kind == Kind::Pair {
+                            sub.windows
+                                .insert(id, (e.starts, e.expires.expect("finite pair")));
+                        }
+                        &e.signal
+                    });
                 let mut pose = p.pose?;
                 if let Some(g) = grid {
                     let fast = id == v.id
@@ -797,6 +823,47 @@ mod tests {
         assert!(r.encounter(&new, &b).is_none());
         r.set_block("b", "a", false);
         assert!(r.encounter(&new, &b).is_some());
+    }
+    #[test]
+    fn late_pair_observer_gets_original_window_and_loses_it_on_block_or_separation() {
+        let mut r = Rooms::new(8, Duration::ZERO, Duration::from_secs(3), &[])
+            .with_pairs(
+                &["dance"],
+                Duration::from_secs(3),
+                Duration::from_secs(6),
+                |a, b| distance(a, b) < 2.,
+            )
+            .with_pair_lead(Duration::from_millis(180));
+        let t = Instant::now();
+        let join = |r: &mut Rooms<()>, name: &str| {
+            r.join_unique("x", name, None, HashSet::new(), ())
+                .unwrap()
+                .0
+        };
+        let a = join(&mut r, "a");
+        let b = join(&mut r, "b");
+        for v in [&a, &b] {
+            r.update(v, Input::Move([0.; 4]), t);
+        }
+        r.update(&a, act("dance", b.id), t);
+        r.update(&b, reply("accept", a.id, 1), t);
+        let c = join(&mut r, "c");
+        r.update(&c, Input::Move([0.; 4]), t);
+        let mut sub = Subscription::default();
+        let start = t + Duration::from_millis(180);
+        for v in [&a, &b, &c] {
+            r.subscribed(v, start + Duration::from_secs(5), &mut sub);
+            assert_eq!(
+                sub.pair_window(a.id),
+                Some((start, start + Duration::from_secs(6)))
+            );
+        }
+        r.set_block("c", "b", true);
+        r.subscribed(&c, start, &mut sub);
+        assert_eq!(sub.pair_window(a.id), None);
+        r.update(&b, Input::Move([8.; 4]), start);
+        r.subscribed(&a, start, &mut sub);
+        assert_eq!(sub.pair_window(a.id), None);
     }
     #[test]
     fn consent_is_private_single_use_and_bound_to_both_visits() {

@@ -134,3 +134,34 @@ test('server timeline interpolates across yaw wrap, holds on stalls and resets o
  push(1,32);assert.equal(read()[0],32)
  r.sync([]);assert.equal(r.size,0)
 })
+
+test('different clock origins and paths recover the same pair phase despite publication wait',async()=>{
+ const {serverClock}=await import('./session.js')
+ for(const [origin,oneWay] of [[400,20],[99000,110]]){
+   let t=0
+   const c=serverClock(()=>origin+t)
+   c.sent()
+   t=2*oneWay+70
+   c.observe({ack:1,receivedMs:8000+oneWay,serverMs:8070+oneWay})
+   t=500
+   assert.equal(c.now(),8500)
+   c.sent()
+   t=900
+   c.observe({ack:2,receivedMs:8510,serverMs:8520})
+   assert.equal(c.now(),8900)
+   t=1000
+   c.observe({ack:2,receivedMs:8510,serverMs:8900})
+   assert.equal(c.now(),9000)
+ }
+})
+
+test('finite pairs wait, seek once per frame, cancel on filtering and resume without replay',async()=>{
+ const {timedPairs}=await import('./session.js'),events=[]
+ const tick=timedPairs({start(){events.push('start');return true},seek(_,w,f){events.push(f)},stop(){events.push('stop')}})
+ const rows=new Map([[1,{seq:4,to:2,action:'dance',begin:100,end:1100}]])
+ for(const t of [10,100,350])tick(rows,t,()=>true)
+ tick(rows,450,()=>false)
+ tick(rows,850,()=>true)
+ tick(rows,1100,()=>true)
+ assert.deepEqual(events,['start',0,.25,'stop','start',.75,'stop'])
+})
