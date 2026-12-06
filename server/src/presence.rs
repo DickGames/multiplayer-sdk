@@ -1,6 +1,6 @@
 //! Spatial worlds or bounded instances with transient, allowlisted actions. The host authenticates
 //! connections, supplies display metadata and chooses the room and action set.
-use crate::cells::{Grid, Interest, Subscription, distance};
+use crate::cells::{distance, Grid, Interest, Subscription};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -18,6 +18,9 @@ pub struct ActionFrame<F, A> {
     /// One optional sampling preference. Never expands the authorized audience.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<u32>,
+    /// Private host-issued receipt, submitted once on reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -72,6 +75,7 @@ struct Peer<T> {
     event: Option<Event>,
     last: Option<Instant>,
     incoming: Option<u32>,
+    resume: Option<([u8; 32], bool, String, Instant)>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Visit {
@@ -134,11 +138,9 @@ impl<T> Rooms<T> {
         let reserved =
             |s: &str| matches!(s, "accept" | "decline" | "release") || s.starts_with("pair:");
         assert!(self.codes.iter().all(|c| !reserved(c)));
-        assert!(
-            codes
-                .iter()
-                .all(|c| !c.is_empty() && !reserved(c) && !self.codes.contains(*c))
-        );
+        assert!(codes
+            .iter()
+            .all(|c| !c.is_empty() && !reserved(c) && !self.codes.contains(*c)));
         self.pairs = Some(PairRules {
             lead: Duration::ZERO,
             lifetimes: codes
@@ -293,6 +295,7 @@ impl<T> Rooms<T> {
                 event: None,
                 last: None,
                 incoming: None,
+                resume: None,
             },
         );
         let visit = Visit {
@@ -419,6 +422,83 @@ impl<T> Rooms<T> {
     pub fn update(&mut self, v: &Visit, input: Input, now: Instant) -> bool {
         self.update_checked(v, input, now, |_, _, _| true)
     }
+    /// Submit one authenticated half of a persistent interaction after reconnect.
+    /// The host verifies the subject, role, scope, expiry and opaque match key
+    /// before calling. Only opposite halves can match. A failed match consumes
+    /// both requests. New actions cancel pending consent.
+    pub fn resume_hold(
+        &mut self,
+        v: &Visit,
+        key: [u8; 32],
+        sender: bool,
+        code: &str,
+        now: Instant,
+        until: Instant,
+        allow: impl Fn(&str, Pose, Option<Pose>) -> bool,
+    ) -> bool {
+        let Some(rules) = &self.pairs else {
+            return false;
+        };
+        let Some(peers) = self
+            .rooms
+            .get_mut(&v.room)
+            .and_then(|r| r.get_mut(&v.instance))
+        else {
+            return false;
+        };
+        let Some(peer) = peers.get_mut(&v.id) else {
+            return false;
+        };
+        peer.resume = None;
+        if until <= now || rules.lifetimes.get(code) != Some(&None) || peer.pose.is_none() {
+            return false;
+        }
+        let partner = peers.iter().find_map(|(&id, p)| {
+            let (k, role, c, end) = p.resume.as_ref()?;
+            (*k == key && *role != sender && c == code && now < *end).then_some(id)
+        });
+        let Some(other) = partner else {
+            peers.get_mut(&v.id).unwrap().resume = Some((key, sender, code.into(), until));
+            return false;
+        };
+        peers.get_mut(&other).unwrap().resume = None;
+        let (a, b) = if sender { (v.id, other) } else { (other, v.id) };
+        let (Some(x), Some(y)) = (peers[&a].pose, peers[&b].pose) else {
+            return false;
+        };
+        if !Self::visible(&peers[&a], &peers[&b])
+            || !(rules.near)(x, y)
+            || self
+                .spatial
+                .as_ref()
+                .is_some_and(|p| distance(x, y) > p.leave)
+            || !allow(code, x, Some(y))
+            || !allow(code, y, Some(x))
+            || peers.iter().any(|(&id, p)| {
+                p.event.as_ref().is_some_and(|e| {
+                    e.live(now)
+                        && e.kind != Kind::Signal
+                        && [a, b].iter().any(|n| *n == id || *n == e.signal.2)
+                })
+            })
+        {
+            return false;
+        }
+        let target = peers.get_mut(&b).unwrap();
+        target.incoming = Some(a);
+        target.event = None;
+        let source = peers.get_mut(&a).unwrap();
+        source.seq += 1;
+        source.event = Some(Event {
+            endpoints: None,
+            starts: now,
+            signal: Signal(source.seq, format!("pair:{code}"), b),
+            expires: None,
+            kind: Kind::Hold,
+            to: HashSet::new(),
+        });
+        true
+    }
     /// Apply host policy inside the room update, after visibility checks.
     /// Recheck both parties at acceptance. Decline and release remain possible.
     pub fn update_checked(
@@ -482,6 +562,7 @@ impl<T> Rooms<T> {
             }
         }
         let Some(a) = action else { return true };
+        peers.get_mut(&v.id).unwrap().resume = None;
         if a.target != 0
             && !peers
                 .get(&a.target)
@@ -829,11 +910,10 @@ mod tests {
             .find_map(|row| row.3.map(|s| s.0))
             .unwrap();
         r.update_checked(&b, reply("accept", a.id, seq), now, |_, _, _| false);
-        assert!(
-            r.snapshot(&b, now)
-                .iter()
-                .any(|row| row.3.is_some_and(|s| s.1 == "pairing"))
-        );
+        assert!(r
+            .snapshot(&b, now)
+            .iter()
+            .any(|row| row.3.is_some_and(|s| s.1 == "pairing")));
     }
     #[test]
     fn metadata_follows_the_live_visit_only() {
@@ -881,6 +961,58 @@ mod tests {
         assert!(r.encounter(&new, &b).is_none());
         r.set_block("b", "a", false);
         assert!(r.encounter(&new, &b).is_some());
+    }
+    #[test]
+    fn recovery_requires_both_live_halves_and_current_permission() {
+        let mut r = Rooms::new(8, Duration::ZERO, Duration::from_secs(3), &[])
+            .with_pairs(
+                &["hold", "dance"],
+                Duration::from_secs(3),
+                Duration::from_secs(6),
+                |a, b| distance(a, b) < 2.,
+            )
+            .with_pair_lifetime("hold", None);
+        let t = Instant::now();
+        let end = t + Duration::from_secs(2);
+        let a = r.join_unique("x", "a", None, HashSet::new(), ()).unwrap().0;
+        let b = r.join_unique("x", "b", None, HashSet::new(), ()).unwrap().0;
+        for v in [&a, &b] {
+            r.update(v, Input::Move([0.; 4]), t);
+        }
+        let yes = |_: &str, _: Pose, _: Option<Pose>| true;
+        let offer = |r: &mut Rooms<()>, v: &Visit, side| {
+            r.resume_hold(v, [1; 32], side, "hold", t, end, yes)
+        };
+        assert!(!offer(&mut r, &a, true));
+        assert!(!offer(&mut r, &b, true));
+        assert!(!r.resume_hold(&b, [1; 32], false, "dance", t, end, yes));
+        assert!(!r.resume_hold(&b, [1; 32], false, "hold", t, end, |_, _, _| false));
+        r.set_block("a", "b", true);
+        assert!(!offer(&mut r, &a, true));
+        assert!(!offer(&mut r, &b, false));
+        r.set_block("a", "b", false);
+        assert!(!offer(&mut r, &a, true));
+        assert!(!r.resume_hold(
+            &b,
+            [1; 32],
+            false,
+            "hold",
+            end,
+            end + Duration::from_secs(1),
+            yes
+        ));
+        assert!(r.resume_hold(
+            &a,
+            [1; 32],
+            true,
+            "hold",
+            end,
+            end + Duration::from_secs(1),
+            yes
+        ));
+        assert_eq!(r.snapshot(&b, end)[0].3.unwrap().1, "pair:hold");
+        r.update(&b, reply("release", a.id, 1), end);
+        assert!(r.snapshot(&b, end).iter().all(|row| row.3.is_none()));
     }
     #[test]
     fn late_pair_observer_gets_original_window_and_loses_it_on_block_or_separation() {
@@ -1079,10 +1211,10 @@ mod tests {
         assert!(r.snapshot(&f, t)[0].3.is_none());
         r.leave(&a);
         assert!(r.snapshot(&c, t).is_empty());
-        assert!(
-            serde_json::from_str::<Input>(r#"{"pose":[0,0,0,0],"code":"a","target":0,"text":"x"}"#)
-                .is_err()
-        );
+        assert!(serde_json::from_str::<Input>(
+            r#"{"pose":[0,0,0,0],"code":"a","target":0,"text":"x"}"#
+        )
+        .is_err());
     }
 }
 
@@ -1270,11 +1402,10 @@ mod spatial_tests {
             Some(Duration::from_millis(500))
         );
         assert_eq!(sub.sample_interval(visits[2].id), Some(Duration::ZERO));
-        assert!(
-            r.subscribed(&visits[0], t + Duration::from_millis(500), &mut sub)
-                .iter()
-                .all(|r| r.2[3] == 1.)
-        );
+        assert!(r
+            .subscribed(&visits[0], t + Duration::from_millis(500), &mut sub)
+            .iter()
+            .all(|r| r.2[3] == 1.));
     }
     #[test]
     fn seam_hysteresis_far_cadence_immediate_privacy_and_teleport() {
