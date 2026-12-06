@@ -511,6 +511,26 @@ impl<T: Send + 'static> OrderedSlot<T> {
         Self::Running(jobs)
     }
 
+    /// Prepare on a CPU executor and return a continuation to the I/O executor.
+    /// The completion wakes the session directly even if preparation is saturated.
+    /// Both stages are cancelled when their owning slot is dropped.
+    pub fn staged<F, C>(
+        cpu: &tokio::runtime::Handle,
+        io: &tokio::runtime::Handle,
+        prepare: F,
+    ) -> Self
+    where
+        F: std::future::Future<Output = Option<C>> + Send + 'static,
+        C: std::future::Future<Output = Option<T>> + Send + 'static,
+    {
+        let mut jobs = tokio::task::JoinSet::new();
+        jobs.spawn_on(prepare, cpu);
+        Self::start(io, async move {
+            let complete = jobs.join_next().await?.ok()??;
+            complete.await
+        })
+    }
+
     /// Cancellation safe in select. Dropping the slot aborts unfinished work.
     /// None is terminal: the caller must close the session.
     pub async fn finish(&mut self) -> Option<()> {
@@ -553,4 +573,19 @@ async fn ordered_slot_aborts_on_disconnect_and_propagates_failure() {
     assert!(tokio::time::timeout(Duration::from_secs(1), rx).await.unwrap().is_err());
     let mut failed = OrderedSlot::<()>::start(&handle, async { None });
     assert_eq!(failed.finish().await, None);
+}
+
+
+#[tokio::test]
+async fn staged_slot_returns_state_and_propagates_both_failures() {
+    let h = tokio::runtime::Handle::current();
+    for (prepare, send) in [(true, true), (false, true), (true, false)] {
+        let mut slot = OrderedSlot::staged(&h, &h, async move {
+            prepare.then_some(async move { send.then_some(42) })
+        });
+        assert_eq!(slot.finish().await.is_some(), prepare && send);
+        if prepare && send {
+            assert!(matches!(slot, OrderedSlot::Ready(42)));
+        }
+    }
 }
