@@ -92,8 +92,8 @@ impl Column for Field {
     }
 }
 
-// Only use the compact path for vector-only edits that round-trip through
-// f32 exactly. Mixed authorization and metadata edits remain atomic JSON rows.
+// Only use the compact path for edits that round-trip through
+// f32 exactly. Other columns travel in the same revision.
 fn vector_delta(a: &Value, b: &Value, slot: u32, out: &mut Vec<u8>) -> bool {
     let (Some(x), Some(y)) = (a.as_array(), b.as_array()) else {
         return false;
@@ -261,27 +261,16 @@ impl<F> RowStream<F> {
                     reset = true;
                     break;
                 }
-                if let Some(c) = components.filter(|&c| c > 0 && c < new.len() && rows.len() >= 8) {
-                    if old[c] != new[c]
-                        && old
-                            .iter()
-                            .zip(new)
-                            .enumerate()
-                            .all(|(i, (a, b))| i == c || a == b)
-                        && vector_delta(
-                            old[c].json(),
-                            new[c].json(),
-                            index as u32 - next_slot,
-                            &mut vectors,
-                        )
-                    {
-                        next_slot = index as u32 + 1;
-                        continue;
-                    }
-                }
                 let mut patch = Vec::new();
                 for (column, (a, b)) in old.iter().zip(new).enumerate().skip(1) {
                     if a == b {
+                        continue;
+                    }
+                    if components == Some(column)
+                        && rows.len() >= 8
+                        && vector_delta(a.json(), b.json(), index as u32 - next_slot, &mut vectors)
+                    {
+                        next_slot = index as u32 + 1;
                         continue;
                     }
                     if patch.is_empty() {
@@ -351,7 +340,7 @@ impl<F> RowStream<F> {
 mod tests {
     use super::*;
     #[test]
-    fn compact_vectors_preserve_exact_values_and_leave_mixed_edits_in_json() {
+    fn compact_vectors_preserve_exact_values_and_pack_mixed_edits() {
         let mut s = RowStream::default();
         let mut rows = (0..8)
             .map(|i| vec![json!(i), json!([0, 0, 0]), json!(true)])
@@ -363,10 +352,10 @@ mod tests {
         rows[4][1] = json!([0, 2, 0]);
         rows[4][2] = Value::Null;
         let packet = s.encode_components(rows, 1).unwrap();
-        assert_eq!(packet["vectors"], json!([1, "AAUAAMA/AAAAwAECAACAQA=="]));
+        assert_eq!(packet["vectors"], json!([1, "AAUAAMA/AAAAwAECAACAQAECAAAAQA=="]));
         assert_eq!(
             packet["patch"],
-            json!([[3, -1, [1, 0.1]], [4, -1, [1, 2], 2, null]])
+            json!([[3, -1, [1, 0.1]], [4, 2, null]])
         );
     }
     #[test]

@@ -309,10 +309,13 @@ export function rowStream() {
           slot+=1+gap
           while(packet.patch[patch]?.[0]<slot)patch++
           while(packet.insert?.[insert]?.[0]<slot)insert++
-          if(slot>=next.length||packet.patch[patch]?.[0]===slot||packet.insert?.[insert]?.[0]===slot)invalid()
+          if(slot>=next.length||packet.insert?.[insert]?.[0]===slot)invalid()
+          const edit=packet.patch[patch]
+          const mixed=edit?.[0]===slot
+          if(mixed)for(let i=1;i<edit.length;i+=2)if(Math.abs(edit[i])===column)invalid()
           const base=next[slot][column],mask=bytes[pos++]
           if(!Array.isArray(base)||base.length>8||!mask||mask>=2**base.length)invalid()
-          const row=next[slot]=next[slot].slice(),values=row[column]=base.slice()
+          const row=mixed?next[slot]:(next[slot]=next[slot].slice()),values=row[column]=base.slice()
           for(let i=0;i<base.length;i++)if(mask&(1<<i)){
             if(pos+4>bytes.length)invalid()
             const n=view.getFloat32(pos,true)

@@ -63,7 +63,15 @@ test('packed vectors use final slots, preserve old rows and reject malformed edi
    assert.throws(()=>s.read({rev:2,patch:[]}))
  }
  reset()
- assert.throws(()=>s.read({rev:2,patch:[[2,2,null]],vectors}))
+ const mixed=s.read({rev:2,patch:[[2,2,null]],vectors})
+ assert.deepEqual(mixed[2],[2,[0,4,0],null])
+ assert.deepEqual(rows[2],[2,[0,0,0],true])
+ for(const edit of [[2,1,[1,2,3]],[2,-1,[0,1]]]){
+   reset()
+   assert.throws(()=>s.read({rev:2,patch:[edit],vectors}))
+   assert.throws(()=>s.read({rev:2,patch:[]}))
+   assert.deepEqual(rows[0],[0,[0,0,0],true])
+ }
  reset()
  assert.throws(()=>s.read({rev:2,patch:[],remove:[0],insert:[[0,rows[0]]],vectors}))
 })

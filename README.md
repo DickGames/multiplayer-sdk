@@ -162,12 +162,13 @@ not bytes or admission. Large displacements are sent immediately.
 
 RowStream::encode_components(rows, column)
 can replace one changed array element with a negative column and [index,value].
-For snapshots with at least eight rows, vector-only edits with up to eight
+For snapshots with at least eight rows, vector edits with up to eight
 components can share a vectors field [column,base64]. Each record contains an
 unsigned LEB128 gap from the next final slot, a one-byte component mask, and
 little-endian f32 values in ascending bit order. The first gap starts at slot
-zero. Only exactly representable changes enter this stream. Mixed edits stay
-in patch. A slot can appear in only one edit stream. Apply membership first.
+zero. Only exactly representable changes enter this stream. Other columns of the same
+slot may change in patch in the same revision. Reject duplicate writes to a
+column across streams, including negative component keys. Apply membership first.
 Deploy the matching browser rowStream decoder with the sender.
 
 Delivery::encode_fields accepts owned JSON and immutable Field::shared values.
