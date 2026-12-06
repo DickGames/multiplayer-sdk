@@ -66,9 +66,27 @@ export function socketSession({ start, disconnected, initialDelay = 500, maxDela
 
 // Keep application objects alive across roster changes. Each row is
 // [stable id, [x,y,z,yaw], ...application metadata].
-export function peerRoster({ create, update, remove, smoothing, snapDistance }) {
+export function peerRoster({ create, update, remove, smoothing, snapDistance, clock=()=>performance.now() }) {
+  // Estimate the server timeline from the fastest recent delivery. Never
+  // assume that client and server clocks share an epoch. Hold on underrun.
+  let last, arrival, offset, cursor, jitter=0, delay=100
+  function timestamp(time){
+    const now=clock()
+    if(!Number.isFinite(time)||last===undefined||time<=last||time-last>1000||now-arrival>1000){
+      for(const peer of peers.values())peer.frames=undefined
+      last=Number.isFinite(time)?time:undefined
+      arrival=now;offset=time-now;cursor=-Infinity;jitter=0;delay=100
+      return
+    }
+    const gap=time-last
+    jitter+=0.125*(Math.abs(now-arrival-gap)-jitter)
+    delay=Math.max(75,Math.min(220,delay+0.2*(gap+2*jitter-delay)))
+    offset=Math.max(time-now,offset-gap*0.002)
+    last=time;arrival=now
+  }
   const peers = new Map()
-  function sync(rows) {
+  function sync(rows,serverMs) {
+    if(last!==undefined||Number.isFinite(serverMs))timestamp(serverMs)
     const ids = new Set(rows.map(row => row[0]))
     for (const [id, peer] of peers) {
       if (ids.has(id)) continue
@@ -82,6 +100,12 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance }) 
         peer = { value: create(row), pose: [...goal] }
         peers.set(id, peer)
       }
+      if(last!==undefined){
+        const jump=peer.goal&&Math.hypot(...goal.slice(0,3).map((x,i)=>x-peer.goal[i]))>snapDistance
+        if(!peer.frames||jump)peer.frames=[]
+        peer.frames.push([last,goal])
+        if(peer.frames.length>12)peer.frames.shift()
+      }
       peer.goal = goal
       update?.(peer.value, row)
     }
@@ -90,14 +114,25 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance }) 
   // membership snapshots create peers, so a delayed delta cannot revive one.
   function move(id, goal) {
     const peer = peers.get(id)
-    if (peer) peer.goal = goal
+    if (peer) {peer.frames=undefined;peer.goal = goal}
   }
   function forEach(visit) {
     for (const [id, peer] of peers) visit(id, peer.value, peer.pose)
   }
   function sample(dt, visit) {
     const blend = 1 - Math.exp(-Math.max(0, dt) * smoothing)
-    for (const [id, { pose, goal, value }] of peers) {
+    if(last!==undefined)cursor=Math.max(cursor,Math.min(last,clock()+offset-delay))
+    for (const [id, { pose, goal, value, frames }] of peers) {
+      if(frames?.length){
+        while(frames.length>1&&frames[1][0]<=cursor)frames.shift()
+        const [t,a]=frames[0], [end,b]=frames[1]??frames[0]
+        const f=end===t?0:Math.max(0,Math.min(1,(cursor-t)/(end-t)))
+        for(let i=0;i<3;i++)pose[i]=a[i]+f*(b[i]-a[i])
+        const angle=b[3]-a[3]
+        pose[3]=a[3]+f*Math.atan2(Math.sin(angle),Math.cos(angle))
+        visit(id,pose,value,goal)
+        continue
+      }
       const distance = Math.hypot(goal[0]-pose[0], goal[1]-pose[1], goal[2]-pose[2])
       const k = distance > snapDistance ? 1 : blend
       for (let i = 0; i < 3; i++) pose[i] += k * (goal[i] - pose[i])
@@ -111,9 +146,16 @@ export function peerRoster({ create, update, remove, smoothing, snapDistance }) 
 
 // One optional action per movement packet. Sequence numbers are scoped to
 // a sender's visit. A repeated snapshot must not restart a visual effect.
-export function signalChannel() {
+export function signalChannel({retainMs=0,clock=()=>performance.now()}={}) {
   let pending
-  const seen = new Map()
+  const seen = new Map(), expires = new Map()
+  function prune(now){
+    for(const [id,until] of expires){
+      if(until>now)break
+      expires.delete(id)
+      seen.delete(id)
+    }
+  }
   return {
     queue(code, target = 0, invite) {
       if ((pending && !(code === 'release' && invite !== undefined)) || typeof code !== 'string' || !code || !Number.isSafeInteger(target) || target < 0) return false
@@ -128,15 +170,21 @@ export function signalChannel() {
       return {pose, ...action}
     },
     receive(id, signal) {
+      if(expires.size){prune(clock());expires.delete(id)}
       if (!Array.isArray(signal) || !Number.isSafeInteger(signal[0]) || signal[0] <= (seen.get(id) ?? 0)) return false
       seen.set(id, signal[0])
       return true
     },
     remove(id) {
-      seen.delete(id)
+      if(retainMs>0&&seen.has(id)){
+        const now=clock()
+        prune(now)
+        expires.delete(id)
+        expires.set(id,now+retainMs)
+      }else seen.delete(id)
       if (pending?.target === id) pending = undefined
     },
-    reset() { pending = undefined; seen.clear() }
+    reset() { pending = undefined; seen.clear(); expires.clear() }
   }
 }
 

@@ -141,3 +141,10 @@ not bytes or admission. Large displacements are sent immediately.
 After negotiating component support, RowStream::encode_components(rows, column)
 can replace one changed array element with a negative column and [index,value].
 Browser rowStream accepts both formats. Keep encode for older receivers.
+
+Pass the server publication time in milliseconds as the second argument to
+peerRoster.sync to interpolate on a shared timeline. The receiver estimates
+relative clock offset and buffers 75–220 ms according to arrival jitter.
+It holds the last pose on underrun and resets on discontinuities. Authorization
+uses current server state. For temporary interest loss, set signalChannel's
+retainMs above the lifetime of one-shot signals. Reset on reconnect.

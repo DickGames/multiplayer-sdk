@@ -33,3 +33,14 @@ test('a valid release takes priority over a queued action',()=>{
  assert.ok(!s.queue('wave'))
  assert.deepEqual(s.packet(pose),{pose,code:'release',target:2,invite:9})
 })
+test('brief interest loss cannot replay a one-shot, reconnect clears history',()=>{
+ let now=0
+ const s=signalChannel({retainMs:5000,clock:()=>now})
+ assert.ok(s.receive(2,[1,'wave',0]))
+ s.remove(2);now=200
+ assert.equal(s.receive(2,[1,'wave',0]),false)
+ s.remove(2);now=6000
+ assert.ok(s.receive(2,[1,'wave',0]))
+ s.reset()
+ assert.ok(s.receive(2,[1,'wave',0]))
+})

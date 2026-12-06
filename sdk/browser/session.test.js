@@ -117,3 +117,20 @@ test('independent sender survives delayed replies, skips idle and preserves pend
  assert.deepEqual([...pick([[3,1.5],[2,2],[1,1]])],[1,2])
  assert.deepEqual([...pick([[3,20],[2,2],[1,1]],[3])],[3,1])
 })
+
+test('server timeline interpolates across yaw wrap, holds on stalls and resets on teleport or clock discontinuity',()=>{
+ let now=0
+ const r=peerRoster({create:()=>null,clock:()=>now,smoothing:17,snapDistance:4})
+ const push=(t,x,yaw=0)=>r.sync([[1,[x,0,0,yaw]]],1700000000000+t)
+ function read(){let result;r.sample(.016,(_,p)=>result=p.slice());return result}
+ push(0,0,3.1);now=100;push(100,1,-3.1);now=150
+ assert.equal(read()[0],.5)
+ assert.ok(Math.abs(read()[3]-Math.PI)<1e-6)
+ now=350;assert.equal(read()[0],1)
+ push(200,2);const previous=read()[0]
+ now=351;push(300,3);assert.ok(read()[0]>=previous)
+ now=450;push(400,30);assert.equal(read()[0],30)
+ now=2100;push(500,31);assert.equal(read()[0],31)
+ push(1,32);assert.equal(read()[0],32)
+ r.sync([]);assert.equal(r.size,0)
+})

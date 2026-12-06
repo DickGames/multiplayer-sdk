@@ -20,14 +20,15 @@ export function peerRoster<Id, Extra extends unknown[], Value>(options: {
   remove?(value: Value): void
   smoothing: number
   snapDistance: number
+  clock?:()=>number
 }): {
-  sync(rows: [Id, Pose, ...Extra][]): void
+  sync(rows: [Id, Pose, ...Extra][], serverMs?:number): void
   move(id: Id, goal: Pose): void
   forEach(visit: (id: Id, value: Value, pose: Pose) => void): void
   sample(dt: number, visit: (id: Id, pose: Pose, value: Value, goal: Pose) => void): void
   readonly size: number
 }
-export function signalChannel(): {
+export function signalChannel(options?:{retainMs?:number,clock?:()=>number}): {
   queue(code: string, target?: number, invite?: number): boolean
   packet<T>(pose: T): T | {pose: T, code: string, target: number, invite?: number}
   receive(id: number, signal: readonly [number,string,number] | null): boolean
