@@ -23,10 +23,10 @@ impl Interest {
             && self.leave / self.cell_size <= 64.
     }
 }
-type Cell = (i32, i32);
+pub(crate) type Cell = (i32, i32);
 pub(crate) struct Grid {
     pub policy: Interest,
-    cells: HashMap<Cell, HashSet<u32>>,
+    cells: HashMap<Cell, crate::spatial::Bucket>,
     positions: HashMap<u32, Cell>,
     labels: HashMap<u32, String>,
     regions: HashMap<String, HashSet<u32>>,
@@ -74,8 +74,7 @@ impl Grid {
     fn remove_cell(&mut self, id: u32) {
         if let Some(old) = self.positions.remove(&id) {
             let bucket = self.cells.get_mut(&old).unwrap();
-            bucket.remove(&id);
-            if bucket.is_empty() {
+            if bucket.remove(id) {
                 self.cells.remove(&old);
             }
         }
@@ -83,24 +82,26 @@ impl Grid {
     pub fn update(&mut self, id: u32, p: Pose) {
         let next = self.cell(p[0], p[2]);
         if self.positions.get(&id) == Some(&next) {
+            self.cells.get_mut(&next).unwrap().put(id, p);
             return;
         }
         self.remove_cell(id);
-        self.cells.entry(next).or_default().insert(id);
+        self.cells.entry(next).or_default().put(id, p);
         self.positions.insert(id, next);
     }
     pub fn candidates(&self, p: Pose) -> Vec<u32> {
+        self.neighborhood(p).flat_map(|(_, b)| b.ids()).collect()
+    }
+    pub(crate) fn neighborhood(
+        &self,
+        p: Pose,
+    ) -> impl Iterator<Item = (Cell, &crate::spatial::Bucket)> {
         let (x, z) = self.cell(p[0], p[2]);
         let n = (f64::from(self.policy.leave) / f64::from(self.policy.cell_size)).ceil() as i32;
-        let mut ids = Vec::new();
-        for i in x.saturating_sub(n)..=x.saturating_add(n) {
-            for j in z.saturating_sub(n)..=z.saturating_add(n) {
-                if let Some(bucket) = self.cells.get(&(i, j)) {
-                    ids.extend(bucket);
-                }
-            }
-        }
-        ids
+        (x.saturating_sub(n)..=x.saturating_add(n)).flat_map(move |i| {
+            (z.saturating_sub(n)..=z.saturating_add(n))
+                .filter_map(move |j| self.cells.get(&(i, j)).map(|b| ((i, j), b)))
+        })
     }
 }
 pub(crate) fn distance(a: Pose, b: Pose) -> f32 {
@@ -111,6 +112,7 @@ pub(crate) fn distance(a: Pose, b: Pose) -> f32 {
 /// must always re-evaluate authorization, actions and encounter proofs live.
 #[derive(Default)]
 pub struct Subscription {
+    pub(crate) applied_selection: bool,
     pub(crate) windows: HashMap<u32, (Instant, Instant, [Pose; 2])>,
     owner: Option<u32>,
     fast_limit: Option<usize>,
@@ -118,6 +120,10 @@ pub struct Subscription {
     poses: HashMap<u32, (Pose, Instant)>,
 }
 impl Subscription {
+    /// Whether the last snapshot used a current child geometry result.
+    pub fn applied_selection(&self) -> bool {
+        self.applied_selection
+    }
     /// Timing only for finite pair events authorized in the latest snapshot.
     pub fn pair_window(&self, sender: u32) -> Option<(Instant, Instant, [Pose; 2])> {
         self.windows.get(&sender).copied()

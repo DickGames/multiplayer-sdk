@@ -635,6 +635,29 @@ impl<T> Rooms<T> {
         now: Instant,
         sub: &mut Subscription,
     ) -> Vec<(u32, &'a T, Pose, Option<&'a Signal>)> {
+        self.subscribed_selected(v, now, sub, None)
+    }
+    /// Capture immutable geometry while holding the room read lock, then
+    /// release the lock before awaiting Query::run.
+    pub fn spatial_query(&self, v: &Visit) -> Option<crate::spatial::Query> {
+        let origin = self
+            .rooms
+            .get(&v.room)?
+            .get(&v.instance)?
+            .get(&v.id)?
+            .pose?;
+        Some(self.grids.get(&v.room)?.query(v.id, origin))
+    }
+    /// Stale geometry falls back locally. Always apply live access rules,
+    /// hysteresis, interaction priority and per-viewer sampling here.
+    pub fn subscribed_selected<'a>(
+        &'a self,
+        v: &Visit,
+        now: Instant,
+        sub: &mut Subscription,
+        selection: Option<crate::spatial::Selection>,
+    ) -> Vec<(u32, &'a T, Pose, Option<&'a Signal>)> {
+        sub.applied_selection = false;
         sub.windows.clear();
         let Some(peers) = self.rooms.get(&v.room).and_then(|r| r.get(&v.instance)) else {
             return vec![];
@@ -644,23 +667,47 @@ impl<T> Rooms<T> {
         };
         sub.bind(v.id);
         let grid = self.grids.get(&v.room);
+        let mut ranked = Vec::new();
         let mut ids = if let Some(g) = grid {
             let Some(origin) = viewer.pose else {
                 return vec![];
             };
-            g.candidates(origin)
-                .into_iter()
-                .filter(|id| {
-                    let p = &peers[id];
-                    let radius = if sub.contains(*id) {
-                        g.policy.leave
-                    } else {
-                        g.policy.enter
-                    };
-                    Self::visible(viewer, p)
-                        && p.pose.is_some_and(|q| distance(origin, q) <= radius)
-                })
-                .collect::<Vec<_>>()
+            let mut ids = Vec::new();
+            let ordered = selection.and_then(|s| s.current(g, v.id, origin));
+            let sorted = ordered.is_some();
+            sub.applied_selection = sorted;
+            let mut consider = |id: u32, d: f32| {
+                let radius = if sub.contains(id) {
+                    g.policy.leave
+                } else {
+                    g.policy.enter
+                };
+                if d <= radius && peers.get(&id).is_some_and(|p| Self::visible(viewer, p)) {
+                    ids.push(id);
+                    if id != v.id && d <= g.policy.near && sub.fast_limit().is_some() {
+                        ranked.push((d, id))
+                    }
+                }
+            };
+            if let Some(order) = ordered {
+                for (id, d) in order {
+                    consider(id, d)
+                }
+            } else {
+                for id in g.candidates(origin) {
+                    if let Some(p) = peers[&id].pose {
+                        consider(id, distance(origin, p))
+                    }
+                }
+            }
+            if let Some(limit) = sub.fast_limit() {
+                if !sorted && ranked.len() > limit {
+                    ranked.select_nth_unstable_by(limit, |a, b| {
+                        a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+                    });
+                }
+            }
+            ids
         } else {
             peers
                 .iter()
@@ -671,27 +718,10 @@ impl<T> Rooms<T> {
         ids.sort_unstable();
         let visible: HashSet<_> = ids.iter().copied().collect();
         sub.retain(&visible);
-        let nearest = grid.and_then(|g| {
-            let limit = sub.fast_limit()?;
-            if ids.len() <= limit.saturating_add(1) {
-                return None;
-            }
-            let origin = viewer.pose?;
-            let mut ranked = ids
-                .iter()
-                .copied()
-                .filter(|id| *id != v.id)
-                .filter_map(|id| {
-                    let d = distance(origin, peers[&id].pose?);
-                    (d <= g.policy.near).then_some((d, id))
-                })
-                .collect::<Vec<_>>();
-            if ranked.len() <= limit {
-                return None;
-            }
-            ranked.select_nth_unstable_by(limit, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            Some(ranked[..limit].iter().map(|p| p.1).collect::<HashSet<_>>())
-        });
+        let nearest = sub
+            .fast_limit()
+            .filter(|&limit| ranked.len() > limit)
+            .map(|limit| ranked[..limit].iter().map(|p| p.1).collect::<HashSet<_>>());
         ids.into_iter()
             .filter_map(|id| {
                 let p = &peers[&id];
