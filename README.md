@@ -294,3 +294,8 @@ For optional per-peer data, call `Subscription::ranked_targets(limit, eligible)`
 with distinct, currently authorized IDs and application scores. The lowest scores
 win, with one additional slot for an eligible focused peer. This selection leaves
 the visible roster intact. Recompute eligibility from live state each publication.
+
+For records made of fixed choices, `catalog::pack` and the browser
+`catalogReader` use one ASCII character per field. Pin the same catalog on both
+ends, including choice order. Validate application permissions and required
+fields separately. Changing a catalog changes its wire contract.

@@ -67,3 +67,13 @@ test('packed vectors use final slots, preserve old rows and reject malformed edi
  reset()
  assert.throws(()=>s.read({rev:2,patch:[],remove:[0],insert:[[0,rows[0]]],vectors}))
 })
+
+import {catalogReader} from './session.js'
+test('catalog records match the Rust vector and preserve absent fields',()=>{
+ const read=catalogReader({z:[false,true],a:[null],m:[0,1]})
+ assert.deepEqual(read('BAC'),{a:null,z:true})
+ assert.deepEqual(read('ABB'),{m:0,z:false})
+ for(const invalid of ['BA','BAAA','B!C','BAD',null])assert.throws(()=>read(invalid))
+ assert.throws(()=>catalogReader({a:[1,1]}))
+ assert.throws(()=>catalogReader({a:Array.from({length:64},(_,i)=>i)}))
+})

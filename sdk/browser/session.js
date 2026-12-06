@@ -433,3 +433,25 @@ export function timedPairs({start,seek,stop}){
     return pending
   }
 }
+
+/** Decode server::catalog::pack records. Pin the same catalog at both ends. */
+export function catalogReader(catalog) {
+  const digits='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+  const fields=Object.keys(catalog).sort().map(key=>{
+    const values=catalog[key]
+    if(/[^\x00-\x7f]/.test(key)||!Array.isArray(values)||values.length>63||
+       new Set(values).size!==values.length||values.some(v=>v!==null&&
+         typeof v!=='string'&&typeof v!=='boolean'&&!Number.isFinite(v)))throw Error('Invalid catalog')
+    return [key,values.slice()]
+  })
+  return wire=>{
+    if(typeof wire!=='string'||wire.length!==fields.length)throw Error('Invalid catalog record')
+    const entries=[]
+    for(let i=0;i<fields.length;i++){
+      const n=digits.indexOf(wire[i]),[key,values]=fields[i]
+      if(n<0||n>values.length)throw Error('Invalid catalog choice')
+      if(n)entries.push([key,values[n-1]])
+    }
+    return Object.fromEntries(entries)
+  }
+}

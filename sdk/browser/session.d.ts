@@ -58,3 +58,7 @@ export function timedPairs(callbacks:{
   seek(id:number,window:PairWindow,phase:number):void
   stop(id:number,window:PairWindow):void
 }):(windows:Map<number,PairWindow>,now:number|undefined,visible:(from:number,to:number)=>boolean)=>boolean
+
+export function catalogReader<T extends Record<string, readonly (string|number|boolean|null)[]>>(
+  catalog: T
+): (wire:string) => Partial<{[K in keyof T]: T[K][number]}>
