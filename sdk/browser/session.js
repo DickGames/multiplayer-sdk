@@ -139,3 +139,43 @@ export function signalChannel() {
     reset() { pending = undefined; seen.clear() }
   }
 }
+
+// One decoder per reliable socket. Returned rows and nested values are read-only.
+// A malformed patch invalidates the baseline until another full roster arrives.
+export function rowStream() {
+  let revision, rows
+  const uint=n=>Number.isInteger(n)&&n>=0&&n<=0xffffffff
+  function reset(){revision=rows=undefined}
+  function invalid(){reset();throw Error('Invalid row stream or missing baseline')}
+  return {reset,read(packet){
+    if(!packet||!uint(packet.rev))invalid()
+    if(Array.isArray(packet.rows)&&packet.patch===undefined){
+      const ids=new Set()
+      for(const row of packet.rows){
+        if(!Array.isArray(row)||!uint(row[0])||ids.has(row[0]))invalid()
+        ids.add(row[0])
+      }
+      rows=packet.rows
+    }else{
+      if(!rows||packet.rows!==undefined||!Array.isArray(packet.patch)||packet.rev!==revision+1)invalid()
+      const next=rows.slice()
+      let previous=-1
+      for(const patch of packet.patch){
+        if(!Array.isArray(patch)||patch.length<3||patch.length%2!==1)invalid()
+        const slot=patch[0]
+        if(!uint(slot)||slot<=previous||slot>=rows.length)invalid()
+        previous=slot
+        const row=next[slot]=rows[slot].slice()
+        let column=0
+        for(let i=1;i<patch.length;i+=2){
+          if(!uint(patch[i])||patch[i]<=column||patch[i]>=row.length)invalid()
+          column=patch[i]
+          row[column]=patch[i+1]
+        }
+      }
+      rows=next
+    }
+    revision=packet.rev
+    return rows
+  }}
+}

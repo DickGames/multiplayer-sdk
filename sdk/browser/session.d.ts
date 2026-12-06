@@ -34,3 +34,9 @@ export function signalChannel(): {
   remove(id: number): void
   reset(): void
 }
+
+/** One decoder per ordered connection. Treat nested values as immutable. */
+export function rowStream(): {
+  reset(): void
+  read(packet: unknown): readonly (readonly unknown[])[]
+}

@@ -100,3 +100,22 @@ Broadcast effects only on a fresh successful execution. After an expired retry
 or reconnect, send the current authoritative snapshot and cursor. The cache is
 in memory. Rotate the epoch after a restart unless command state and mutations
 were persisted together. Existing transports and wire formats are unchanged.
+
+### Ordered row deltas
+
+Use one `rows::RowStream` per recipient on a reliable ordered connection.
+Negotiate the format before sending it. Filter the roster and every private
+field for this recipient before calling encode. Column zero is a unique u32
+ID. Keep ordering stable. A changed roster, order or row width forces a
+replacement. A changed field is sent whole, including explicit null when
+access expires. Send every packet, including empty patches. On write failure
+discard the stream and reconnect with a fresh baseline.
+
+A replacement is `{rev,rows}`. Otherwise `{rev,patch}` increments rev by one.
+Each patch entry contains the zero-based row index followed by ascending
+column/value pairs. Rows are also ordered by increasing index. Revision wrap
+sends a replacement. In the browser create `rowStream()` from /session per
+socket and pass parsed packets to read. Treat returned snapshots as immutable.
+A gap or invalid patch clears the decoder and throws. Reconnect or request a
+full replacement before applying further patches. Clear displayed peers on
+disconnect. Never log raw packets containing credentials or private fields.
