@@ -174,6 +174,12 @@ slot may change in patch in the same revision. Reject duplicate writes to a
 column across streams, including negative component keys. Apply membership first.
 Deploy the matching browser rowStream decoder with the sender.
 
+timing::InputQueue reads ahead on a caller-supplied executor while the session
+prepares a snapshot. Give it a positive capacity and a reader returning the
+transport and one item, or None at EOF. It reserves space before reading,
+drains in order, timestamps arrival and cancels the reader on drop. Bound the
+transport frame size too. Keep rate limits and authoritative time at consumption.
+
 Delivery::publish_on finishes one encoded revision on a caller-supplied Tokio
 executor. Move the socket into the future, wait for any required durable receipt,
 then validate the current session and policy. Return WriteOutcome::Sent only after

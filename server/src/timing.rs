@@ -232,3 +232,90 @@ async fn queued_reads_are_bounded_and_publication_does_not_reset_rate() {
     assert_eq!(pace.select(&mut publish, async { 4 }).await, None);
     assert_eq!(pace.select(&mut publish, async { 5 }).await, None);
 }
+
+/// One ordered reader per session. Reserve capacity before polling the transport
+/// so a stalled consumer pushes back on the socket without dropping actions.
+/// Arrival is diagnostic. Advance simulation on its own monotonic clock.
+pub struct InputQueue<T> {
+    inbox: tokio::sync::mpsc::Receiver<(std::time::Instant, T)>,
+    _reader: tokio::task::JoinSet<()>,
+}
+
+impl<T: Send + 'static> InputQueue<T> {
+    pub fn start<S, F, R>(
+        executor: &tokio::runtime::Handle,
+        capacity: usize,
+        mut source: S,
+        mut read: F,
+    ) -> Self
+    where
+        S: Send + 'static,
+        F: FnMut(S) -> R + Send + 'static,
+        R: std::future::Future<Output = Option<(S, T)>> + Send + 'static,
+    {
+        let (tx, inbox) = tokio::sync::mpsc::channel(capacity);
+        let mut jobs = tokio::task::JoinSet::new();
+        jobs.spawn_on(
+            async move {
+                while let Ok(slot) = tx.reserve().await {
+                    let Some((next, value)) = read(source).await else {
+                        break;
+                    };
+                    slot.send((std::time::Instant::now(), value));
+                    source = next;
+                }
+            },
+            executor,
+        );
+        Self {
+            inbox,
+            _reader: jobs,
+        }
+    }
+
+    pub async fn recv(&mut self) -> Option<(std::time::Instant, T)> {
+        self.inbox.recv().await
+    }
+}
+
+#[tokio::test]
+async fn input_queue_bounds_reads_preserves_order_and_drains_before_eof() {
+    let (tx, mut polls) = tokio::sync::mpsc::unbounded_channel();
+    let mut queue = InputQueue::start(&tokio::runtime::Handle::current(), 2, 0, move |n| {
+        tx.send(n).unwrap();
+        async move { (n < 3).then_some((n + 1, n)) }
+    });
+    assert_eq!(polls.recv().await, Some(0));
+    assert_eq!(polls.recv().await, Some(1));
+    assert!(polls.try_recv().is_err());
+    let (first, n) = queue.recv().await.unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(polls.recv().await, Some(2));
+    let (second, n) = queue.recv().await.unwrap();
+    assert!(second >= first);
+    assert_eq!(n, 1);
+    assert_eq!(queue.recv().await.unwrap().1, 2);
+    assert!(queue.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn dropping_input_queue_cancels_a_blocked_read() {
+    let (tx, closed) = tokio::sync::oneshot::channel::<()>();
+    let queue = InputQueue::<()>::start(
+        &tokio::runtime::Handle::current(),
+        1,
+        tx,
+        |source| async move {
+            std::future::pending::<()>().await;
+            Some((source, ()))
+        },
+    );
+    tokio::task::yield_now().await;
+    drop(queue);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), closed)
+            .await
+            .unwrap()
+            .is_err()
+    );
+}
