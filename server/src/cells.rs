@@ -111,7 +111,7 @@ pub(crate) fn distance(a: Pose, b: Pose) -> f32 {
 /// must always re-evaluate authorization, actions and encounter proofs live.
 #[derive(Default)]
 pub struct Subscription {
-    pub(crate) windows: HashMap<u32, (Instant, Instant)>,
+    pub(crate) windows: HashMap<u32, (Instant, Instant, [Pose; 2])>,
     owner: Option<u32>,
     fast_limit: Option<usize>,
     epoch: Option<Instant>,
@@ -119,7 +119,7 @@ pub struct Subscription {
 }
 impl Subscription {
     /// Timing only for finite pair events authorized in the latest snapshot.
-    pub fn pair_window(&self, sender: u32) -> Option<(Instant, Instant)> {
+    pub fn pair_window(&self, sender: u32) -> Option<(Instant, Instant, [Pose; 2])> {
         self.windows.get(&sender).copied()
     }
 

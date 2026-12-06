@@ -47,6 +47,7 @@ enum Kind {
     Hold,
 }
 struct Event {
+    endpoints: Option<[Pose; 2]>,
     starts: Instant,
     signal: Signal,
     expires: Option<Instant>,
@@ -460,6 +461,12 @@ impl<T> Rooms<T> {
                     {
                         return None;
                     }
+                    if let Some(anchors) = e.endpoints {
+                        let accepted = anchors[usize::from(id != v.id)];
+                        if !(rules.near)(pose, accepted) {
+                            return Some(id);
+                        }
+                    }
                     let other = if id == v.id { e.signal.2 } else { id };
                     (!peers
                         .get(&other)
@@ -545,6 +552,7 @@ impl<T> Rooms<T> {
                     now
                 };
                 sender.event = Some(Event {
+                    endpoints: lifetime.map(|_| [other, pose]),
                     starts,
                     signal: Signal(sender.seq, code, v.id),
                     kind: if lifetime.is_none() {
@@ -604,6 +612,7 @@ impl<T> Rooms<T> {
         peer.seq += 1;
         peer.last = Some(now);
         peer.event = Some(Event {
+            endpoints: None,
             starts: now,
             signal: Signal(peer.seq, a.code, a.target),
             expires: Some(now + ttl),
@@ -702,8 +711,14 @@ impl<T> Rooms<T> {
                     })
                     .map(|e| {
                         if e.kind == Kind::Pair {
-                            sub.windows
-                                .insert(id, (e.starts, e.expires.expect("finite pair")));
+                            sub.windows.insert(
+                                id,
+                                (
+                                    e.starts,
+                                    e.expires.expect("finite pair"),
+                                    e.endpoints.expect("accepted endpoints"),
+                                ),
+                            );
                         }
                         &e.signal
                     });
@@ -855,7 +870,7 @@ mod tests {
             r.subscribed(v, start + Duration::from_secs(5), &mut sub);
             assert_eq!(
                 sub.pair_window(a.id),
-                Some((start, start + Duration::from_secs(6)))
+                Some((start, start + Duration::from_secs(6), [[0.; 4]; 2]))
             );
         }
         r.set_block("c", "b", true);
