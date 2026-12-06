@@ -168,3 +168,67 @@ mod tests {
         assert_eq!(w.apply(&mut n, u64::MAX, 3, &[1], add), Ok(0));
     }
 }
+
+/// Bound read bursts while allowing queued input to catch up after a slow
+/// publication. Pass a cancellation-safe read. None means publish now.
+pub struct InputPacer {
+    spacing: std::time::Duration,
+    burst: u32,
+    reads: u32,
+    next: tokio::time::Instant,
+}
+impl InputPacer {
+    pub fn new(spacing: std::time::Duration, burst: u32) -> Self {
+        assert!(!spacing.is_zero() && burst > 0);
+        Self {
+            spacing,
+            burst,
+            reads: 0,
+            next: tokio::time::Instant::now(),
+        }
+    }
+    pub async fn select<T>(
+        &mut self,
+        publish: &mut tokio::time::Interval,
+        read: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let due = self.next;
+        let input = async move {
+            if due > tokio::time::Instant::now() {
+                tokio::time::sleep_until(due).await
+            }
+            read.await
+        };
+        let result = if self.reads < self.burst {
+            tokio::select! {biased; value=input=>Some(value), _=publish.tick()=>None}
+        } else {
+            tokio::select! {biased; _=publish.tick()=>None, value=input=>Some(value)}
+        };
+        if result.is_some() {
+            self.reads = self.reads.saturating_add(1);
+            let now = tokio::time::Instant::now();
+            let oldest = now
+                .checked_sub(self.spacing * (self.burst - 1))
+                .unwrap_or(now);
+            self.next = self.next.max(oldest) + self.spacing;
+        } else {
+            self.reads = 0;
+        }
+        result
+    }
+}
+
+#[tokio::test]
+async fn queued_reads_are_bounded_and_publication_does_not_reset_rate() {
+    use std::time::Duration;
+    let mut pace = InputPacer::new(Duration::from_secs(60), 3);
+    pace.next -= Duration::from_secs(240); // Accumulate more than the burst limit.
+    let mut publish = tokio::time::interval(Duration::from_millis(1));
+    publish.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tokio::time::sleep(Duration::from_millis(4)).await;
+    for n in 1..=3 {
+        assert_eq!(pace.select(&mut publish, async { n }).await, Some(n));
+    }
+    assert_eq!(pace.select(&mut publish, async { 4 }).await, None);
+    assert_eq!(pace.select(&mut publish, async { 5 }).await, None);
+}
