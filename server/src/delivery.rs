@@ -44,7 +44,64 @@ impl FieldRows {
         self.rows
     }
 }
+/// A single recipient publication. The exclusive borrow prevents a baseline
+/// change between checking a retained row and encoding the frame.
+pub struct Publication<'a> {
+    delivery: &'a mut Delivery,
+    pool: &'a Pool,
+    rows: FieldRows,
+    reuse: bool,
+}
+impl Publication<'_> {
+    /// Call once per currently authorized row. The predicate must compare
+    /// every non-ID field, including revoked permissions. Returning false
+    /// requests a freshly built row. A remote encoder always receives full rows.
+    pub fn retain_if(&mut self, id: u32, same: impl FnOnce(&[Field]) -> bool) -> bool {
+        if self.pool.count() != 0 {
+            return false;
+        }
+        let Some(old) = self.delivery.local.rows.get(self.rows.used) else {
+            return false;
+        };
+        if old.first().and_then(|v| v.value().as_u64()) != Some(id.into()) || !same(old) {
+            return false;
+        }
+        self.rows.push::<0>([]);
+        self.reuse = true;
+        true
+    }
+
+    pub fn push<const N: usize>(&mut self, fields: [Field; N]) {
+        assert!(N > 0, "row requires an ID");
+        self.rows.push(fields);
+    }
+
+    pub async fn encode(self, column: usize) -> Result<String, &'static str> {
+        let rows = self.rows.finish();
+        if !self.reuse {
+            return self.delivery.encode_fields(self.pool, rows, column).await;
+        }
+        let (packet, old) = self
+            .delivery
+            .local
+            .encode_snapshot(rows, Some(column), true)?;
+        self.delivery.previous = old;
+        self.delivery.remote = false;
+        Ok(packet.to_string())
+    }
+}
+
 impl Delivery {
+    pub fn publication<'a>(&'a mut self, pool: &'a Pool, count: usize) -> Publication<'a> {
+        let rows = self.begin_rows(count);
+        Publication {
+            delivery: self,
+            pool,
+            rows,
+            reuse: false,
+        }
+    }
+
     pub fn begin_rows(&mut self, count: usize) -> FieldRows {
         let mut rows = std::mem::take(&mut self.spare);
         if count < rows.capacity() / 4 {
@@ -60,6 +117,11 @@ impl Delivery {
     pub fn discard(&mut self) {
         if self.remote {
             self.discard = true
+        }
+        for (old, new) in self.previous.rows.iter_mut().zip(&mut self.local.rows) {
+            if old.is_empty() {
+                std::mem::swap(old, new);
+            }
         }
         self.local = std::mem::take(&mut self.previous);
     }
@@ -299,4 +361,44 @@ fn committed_storage_reuses_capacity_without_replaying_private_fields() {
         serde_json::to_value(rows).unwrap(),
         serde_json::json!([[3]])
     );
+}
+
+#[tokio::test]
+async fn retained_publications_preserve_rollback_revocation_and_membership() {
+    let pool = Pool::new(Default::default(), "unused", 0, Duration::from_secs(1));
+    let mut d = Delivery::default();
+    let row = |id: u32, token: Value| [Field::Owned(id.into()), Field::Owned(token)];
+    let mut p = d.publication(&pool, 2);
+    p.push(row(1, "first".into()));
+    p.push(row(2, "private".into()));
+    p.encode(1).await.unwrap();
+    d.commit();
+    let ptr = d.local.rows[0].as_ptr();
+    let mut p = d.publication(&pool, 2);
+    assert!(p.retain_if(1, |r| r[1].value() == "first"));
+    assert!(!p.retain_if(2, |r| r[1].value().is_null()));
+    p.push(row(2, Value::Null));
+    let packet: Value = serde_json::from_str(&p.encode(1).await.unwrap()).unwrap();
+    assert_eq!(packet, serde_json::json!({"rev":2,"patch":[[1,1,null]]}));
+    assert_eq!(ptr, d.local.rows[0].as_ptr());
+    d.discard();
+    assert_eq!(ptr, d.local.rows[0].as_ptr());
+    assert_eq!(d.local.rows[1][1].value(), "private");
+    let mut p = d.publication(&pool, 1);
+    assert!(p.retain_if(1, |_| true));
+    let packet: Value = serde_json::from_str(&p.encode(1).await.unwrap()).unwrap();
+    assert_eq!(packet["rev"], 2);
+    assert_eq!(packet["remove"], serde_json::json!([1]));
+    d.commit();
+    let mut p = d.publication(&pool, 1);
+    assert!(!p.retain_if(2, |_| panic!("wrong identity")));
+    assert!(p.retain_if(1, |_| true));
+    let packet: Value = serde_json::from_str(&p.encode(1).await.unwrap()).unwrap();
+    assert_eq!(packet["patch"], serde_json::json!([]));
+    d.commit();
+    d.local.revision = u32::MAX;
+    let mut p = d.publication(&pool, 1);
+    assert!(p.retain_if(1, |_| true));
+    let packet: Value = serde_json::from_str(&p.encode(1).await.unwrap()).unwrap();
+    assert_eq!(packet["rows"], serde_json::json!([[1, "first"]]));
 }

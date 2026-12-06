@@ -304,3 +304,9 @@ Use `Checkpoints::submit_timed` to distinguish queueing, batch assembly,
 durable persistence and notification. The persistence interval includes
 compaction when needed. Compare the consumer's resume time against the later
 of notification and the start of its await to exclude work that overlapped I/O.
+
+For mostly stable rosters, use `Delivery::publication` on one ordered socket.
+Call `retain_if` only after authorizing the row again. Its predicate must
+verify every non-ID field against current recipient state. Push a fresh row
+when it returns false. Encode once, then commit after a successful write or
+discard before retrying a withheld frame. Delegated encoding requests full rows.

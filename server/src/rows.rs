@@ -26,6 +26,15 @@ impl<const N: usize> RecentVectors<N> {
         }
         self.entries.truncate(limit);
     }
+    /// Match a retained observation without allocating or incrementing a
+    /// reference count. Evicted samples conservatively require reconstruction.
+    pub fn matches(&self, vector: [f32; N], previous: &Field) -> bool {
+        let bits = vector.map(f32::to_bits);
+        self.entries
+            .iter()
+            .find(|e| e.0 == bits)
+            .is_some_and(|e| &e.1 == previous)
+    }
     pub fn field(&self, vector: [f32; N]) -> Field {
         let bits = vector.map(f32::to_bits);
         self.entries
@@ -157,14 +166,44 @@ impl<F> RowStream<F> {
         components: Option<usize>,
     ) -> Result<(Value, Self), &'static str>
     where
-        F: Column,
+        F: Column + Clone,
     {
-        // Equal ID columns inherit the validated baseline's uniqueness.
-        let changed = rows.len() != self.rows.len()
-            || rows
+        self.encode_snapshot(rows, components, false)
+    }
+
+    /// Empty slots are internal markers approved against this exact baseline.
+    /// A membership, width or revision reset must materialize them first.
+    pub(crate) fn encode_snapshot(
+        &mut self,
+        mut rows: Vec<Vec<F>>,
+        components: Option<usize>,
+        reuse: bool,
+    ) -> Result<(Value, Self), &'static str>
+    where
+        F: Column + Clone,
+    {
+        let sparse = reuse
+            && self.revision != 0
+            && self.revision != u32::MAX
+            && rows.len() == self.rows.len()
+            && rows
                 .iter()
                 .zip(&self.rows)
-                .any(|(a, b)| a.first() != b.first());
+                .all(|(a, b)| a.is_empty() || (a.len() == b.len() && a.first() == b.first()));
+        if reuse && !sparse {
+            for (i, row) in rows.iter_mut().enumerate() {
+                if row.is_empty() {
+                    row.clone_from(self.rows.get(i).ok_or("Missing retained row")?);
+                }
+            }
+        }
+        // Equal ID columns inherit the validated baseline's uniqueness.
+        let changed = !sparse
+            && (rows.len() != self.rows.len()
+                || rows
+                    .iter()
+                    .zip(&self.rows)
+                    .any(|(a, b)| a.first() != b.first()));
         let mut ids = std::collections::HashSet::new();
         if changed {
             ids.reserve(rows.len());
@@ -215,6 +254,9 @@ impl<F> RowStream<F> {
                     reset = true;
                     break;
                 };
+                if sparse && new.is_empty() {
+                    continue;
+                }
                 if old[0] != new[0] || old.len() != new.len() {
                     reset = true;
                     break;
@@ -291,6 +333,15 @@ impl<F> RowStream<F> {
             }
             packet
         };
+        if sparse {
+            // Move retained allocations into the new baseline. Empty slots
+            // in the rollback snapshot identify precisely what to move back.
+            for (new, old) in rows.iter_mut().zip(&mut self.rows) {
+                if new.is_empty() {
+                    std::mem::swap(new, old);
+                }
+            }
+        }
         let previous = std::mem::replace(self, Self { rows, revision });
         Ok((message, previous))
     }
