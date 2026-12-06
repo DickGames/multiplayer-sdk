@@ -110,6 +110,19 @@ impl Checkpoints {
         write: Value,
         valid: impl FnOnce() -> bool + Send + 'static,
     ) -> Option<Value> {
+        self.submit(key, write, valid)?.await.ok()
+    }
+
+    /// Enqueue immediately so simulation and encoding can overlap disk I/O.
+    /// Await the receipt before acknowledging progress. Dropping a receipt
+    /// does not cancel its write. A later receipt covers earlier ordered writes
+    /// that passed their ownership checks.
+    pub fn submit(
+        &self,
+        key: u128,
+        write: Option<Vec<u8>>,
+        valid: impl FnOnce() -> bool + Send + 'static,
+    ) -> Option<oneshot::Receiver<Option<Vec<u8>>>> {
         let (reply, receive) = oneshot::channel();
         self.0
             .try_send(Request {
@@ -119,7 +132,7 @@ impl Checkpoints {
                 reply,
             })
             .ok()?;
-        receive.await.ok()
+        Some(receive)
     }
 }
 
@@ -151,6 +164,19 @@ async fn restart_fences_stale_writer_and_discards_torn_tail() {
     assert_eq!(store.access(2, None, || true).await, Some(None));
     assert_eq!(store.access(1, None, || true).await, Some(Some(vec![7])));
     assert!(fs::metadata(dir.join("positions.log")).unwrap().len() < 128);
+    drop(store);
+    drop(Admissions::wait_for_owner(&dir).unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn dropping_receipt_keeps_write_order() {
+    let dir = std::env::temp_dir().join(format!("ordered-checkpoints-{}", std::process::id()));
+    let store = Checkpoints::open(Arc::new(Mutex::new(Admissions::open(&dir).unwrap()))).unwrap();
+    drop(store.submit(1, Some(vec![1]), || true).unwrap());
+    let second = store.submit(2, Some(vec![2]), || true).unwrap();
+    assert_eq!(second.await.unwrap(), Some(vec![2]));
+    assert_eq!(store.access(1, None, || true).await, Some(Some(vec![1])));
     drop(store);
     drop(Admissions::wait_for_owner(&dir).unwrap());
     fs::remove_dir_all(dir).unwrap();
