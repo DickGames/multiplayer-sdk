@@ -197,7 +197,7 @@ export function rowStream() {
   function invalid(){reset();throw Error('Invalid row stream or missing baseline')}
   return {reset,read(packet){
     if(!packet||!uint(packet.rev))invalid()
-    if(Array.isArray(packet.rows)&&packet.patch===undefined){
+    if(Array.isArray(packet.rows)&&packet.patch===undefined&&packet.remove===undefined&&packet.insert===undefined){
       const ids=new Set()
       for(const row of packet.rows){
         if(!Array.isArray(row)||!uint(row[0])||ids.has(row[0]))invalid()
@@ -206,14 +206,35 @@ export function rowStream() {
       rows=packet.rows
     }else{
       if(!rows||packet.rows!==undefined||!Array.isArray(packet.patch)||packet.rev!==revision+1)invalid()
-      const next=rows.slice()
+      let next
+      if(packet.remove!==undefined||packet.insert!==undefined){
+        const {remove,insert}=packet
+        if(!Array.isArray(remove)||!Array.isArray(insert))invalid()
+        for(let i=0;i<remove.length;i++)
+          if(!uint(remove[i])||remove[i]>=rows.length||(i&&remove[i]<=remove[i-1]))invalid()
+        const size=rows.length-remove.length+insert.length
+        for(let i=0;i<insert.length;i++){
+          const item=insert[i]
+          if(!Array.isArray(item)||item.length!==2||!uint(item[0])||item[0]>=size||
+             (i&&item[0]<=insert[i-1][0])||!Array.isArray(item[1])||!uint(item[1][0]))invalid()
+        }
+        next=[]
+        const ids=new Set()
+        let old=0,del=0,add=0
+        for(let slot=0;slot<size;slot++){
+          while(remove[del]===old){old++;del++}
+          const row=insert[add]?.[0]===slot?insert[add++][1]:rows[old++]
+          if(!row||ids.has(row[0]))invalid()
+          ids.add(row[0]);next.push(row)
+        }
+      }else next=rows.slice()
       let previous=-1
       for(const patch of packet.patch){
         if(!Array.isArray(patch)||patch.length<3||patch.length%2!==1)invalid()
         const slot=patch[0]
-        if(!uint(slot)||slot<=previous||slot>=rows.length)invalid()
+        if(!uint(slot)||slot<=previous||slot>=next.length)invalid()
         previous=slot
-        const row=next[slot]=rows[slot].slice()
+        const row=next[slot]=next[slot].slice()
         let column=0
         for(let i=1;i<patch.length;i+=2){
           const key=patch[i], index=Math.abs(key)

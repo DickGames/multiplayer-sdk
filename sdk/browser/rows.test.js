@@ -32,3 +32,17 @@ test('component changes preserve baselines and cannot resize arrays or bypass co
    assert.throws(()=>s.read({rev:2,patch:[patch]}))
  }
 })
+test('membership removes old slots, inserts final slots and patches retained poses atomically',()=>{
+ const s=rowStream(),row=(id,x=0)=>[id,[x,0,0,0]]
+ const before=[1,2,4,5].map(id=>row(id))
+ s.read({rev:1,rows:before})
+ const after=s.read({rev:2,remove:[0,3],insert:[[1,row(3)]],patch:[[2,-1,[0,9]]]})
+ assert.deepEqual(after,[row(2),row(3),row(4,9)])
+ assert.deepEqual(before[2],row(4))
+ assert.deepEqual(s.read({rev:3,remove:[],insert:[[0,row(1)]],patch:[[3,1,null]]})[3],[4,null])
+ for(const edit of [{remove:[0,0],insert:[]},{remove:[9],insert:[]},{remove:[],insert:[[0,row(2)]]},{remove:[],insert:[[5,row(8)]]},{remove:[0]}]){
+   s.read({rev:1,rows:before})
+   assert.throws(()=>s.read({rev:2,patch:[],...edit}))
+   assert.throws(()=>s.read({rev:2,patch:[]}))
+ }
+})

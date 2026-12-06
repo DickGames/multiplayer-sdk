@@ -8,8 +8,8 @@ pub struct RowStream {
     rows: Vec<Vec<Value>>,
 }
 impl RowStream {
-    /// Column zero is a unique unsigned 32-bit ID. Any roster, order or
-    /// width change sends a complete replacement. Null is an ordinary value.
+    /// Column zero is a unique unsigned 32-bit ID. Membership edits precede field patches.
+    /// Reordering retained rows or changing their width resets the baseline. Null is an ordinary value.
     pub fn encode(&mut self, rows: Vec<Vec<Value>>) -> Result<Value, &'static str> {
         self.encode_inner(rows, None)
     }
@@ -39,18 +39,45 @@ impl RowStream {
             }
         }
         let revision = self.revision.wrapping_add(1);
-        let reset = self.revision == 0
-            || revision == 0
-            || rows.len() != self.rows.len()
-            || rows
+        let changed =
+            rows.len() != self.rows.len() || rows.iter().zip(&self.rows).any(|(a, b)| a[0] != b[0]);
+        let mut reset = self.revision == 0 || revision == 0;
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        // Retained IDs must form the same subsequence in both snapshots.
+        // Deletions address old slots. Insertions and patches address final slots.
+        let old_ids = (changed && !reset).then(|| {
+            self.rows
                 .iter()
-                .zip(&self.rows)
-                .any(|(a, b)| a.len() != b.len() || a[0] != b[0]);
-        let message = if reset {
-            json!({"rev":revision,"rows":rows})
-        } else {
-            let mut patches = Vec::new();
-            for (index, (old, new)) in self.rows.iter().zip(&rows).enumerate() {
+                .map(|r| r[0].as_u64().unwrap() as u32)
+                .collect::<std::collections::HashSet<_>>()
+        });
+        let mut retained = self.rows.iter().enumerate().filter_map(|(index, row)| {
+            if changed && !ids.contains(&(row[0].as_u64().unwrap() as u32)) {
+                removed.push(index);
+                None
+            } else {
+                Some(row)
+            }
+        });
+        let mut patches = Vec::new();
+        if !reset {
+            for (index, new) in rows.iter().enumerate() {
+                if old_ids
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(&(new[0].as_u64().unwrap() as u32)))
+                {
+                    added.push((index, new));
+                    continue;
+                }
+                let Some(old) = retained.next() else {
+                    reset = true;
+                    break;
+                };
+                if old[0] != new[0] || old.len() != new.len() {
+                    reset = true;
+                    break;
+                }
                 let mut patch = Vec::new();
                 for (column, (a, b)) in old.iter().zip(new).enumerate().skip(1) {
                     if a == b {
@@ -81,8 +108,25 @@ impl RowStream {
                     patches.push(Value::Array(patch))
                 }
             }
+            // Consume trailing removals even when the last visible row left.
+            retained.for_each(drop);
+        }
+        let message = if reset || (changed && added.len() == rows.len()) {
+            json!({"rev":revision,"rows":rows})
+        } else {
             let mut packet = json!({"rev":revision});
             packet["patch"] = Value::Array(patches);
+            if changed {
+                packet["remove"] = json!(removed);
+                packet["insert"] = json!(added);
+                // Compare both encodings only after a large departure.
+                if removed.len() > rows.len() {
+                    let full = json!({"rev":revision,"rows":rows});
+                    if full.to_string().len() < packet.to_string().len() {
+                        packet = full
+                    }
+                }
+            }
             packet
         };
         self.rows = rows;
@@ -110,6 +154,25 @@ mod tests {
         assert_eq!(
             s.encode(rows(1, 6)).unwrap()["patch"],
             json!([[0, 1, [1, 6, 0, 0]]])
+        );
+    }
+    #[test]
+    fn membership_and_pose_share_one_atomic_revision() {
+        let mut s = RowStream::default();
+        let row = |id, x| vec![json!(id), json!([x, 0, 0, 0])];
+        s.encode_components(vec![row(1, 0), row(2, 0), row(4, 0), row(5, 0)], 1)
+            .unwrap();
+        let delta = s
+            .encode_components(vec![row(2, 0), row(3, 0), row(4, 9)], 1)
+            .unwrap();
+        assert_eq!(
+            delta,
+            json!({"rev":2,"remove":[0,3],"insert":[[1,row(3,0)]],"patch":[[2,-1,[0,9]]]})
+        );
+        assert_eq!(
+            s.encode_components(vec![row(2, 0), row(3, 0), row(4, 9)], 1)
+                .unwrap(),
+            json!({"rev":3,"patch":[]})
         );
     }
     #[test]
@@ -142,7 +205,7 @@ mod tests {
         rows.pop();
         assert_eq!(
             stream.encode(rows.clone()).unwrap(),
-            json!({"rev":5,"rows":rows})
+            json!({"rev":5,"remove":[1],"insert":[],"patch":[]})
         );
         assert_eq!(
             RowStream::default().encode(rows.clone()).unwrap(),

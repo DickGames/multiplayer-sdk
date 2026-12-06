@@ -104,10 +104,12 @@ were persisted together. Existing transports and wire formats are unchanged.
 ### Ordered row deltas
 
 Use one `rows::RowStream` per recipient on a reliable ordered connection.
-Negotiate the format before sending it. Filter the roster and every private
+Filter the roster and every private
 field for this recipient before calling encode. Column zero is a unique u32
-ID. Keep ordering stable. A changed roster, order or row width forces a
-replacement. A changed field is sent whole, including explicit null when
+ID. Keep retained rows in stable order. On membership changes, remove lists
+ascending old slots and insert lists [final slot, row] pairs in ascending
+order. Apply these edits together before patching final slots. A reordered
+baseline or changed width requires replacement. Send explicit null when
 access expires. Send every packet, including empty patches. On write failure
 discard the stream and reconnect with a fresh baseline.
 
@@ -138,9 +140,9 @@ Other poses are staggered over far_interval. Membership, privacy and signals
 are evaluated on every snapshot. This bounds routine full-rate pose count,
 not bytes or admission. Large displacements are sent immediately.
 
-After negotiating component support, RowStream::encode_components(rows, column)
+RowStream::encode_components(rows, column)
 can replace one changed array element with a negative column and [index,value].
-Browser rowStream accepts both formats. Keep encode for older receivers.
+Browser rowStream accepts both formats.
 
 Pass the server publication time in milliseconds as the second argument to
 peerRoster.sync to interpolate on a shared timeline. The receiver estimates
