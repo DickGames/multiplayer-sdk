@@ -185,3 +185,14 @@ The [process test](server/tests/authority_process.rs) runs two child workers,
 rejects stale state and kills the destination before publication. It restores
 a serialized coordinator and replays pending movement. Transport security,
 durable storage and game-specific checkpoint contents belong to the host.
+
+For local deterministic simulation, workers::Pool runs bounded length-prefixed
+requests on private child pipes. Start the child with the configured argument
+and call workers::serve before initializing the network runtime. The child
+inherits no environment credentials. Use one workers::Stream per stable group
+and serialize calls. Lane zero is local. Every request carries the last
+committed state, input and authority token. The destination computes one
+speculative tick, then the coordinator validates and publishes. Failed
+requests retry locally under a fresh generation. Callbacks must have no
+external effects. The coordinator remains the sole writer and must stay
+alive. This path does not provide recovery from gateway loss.
