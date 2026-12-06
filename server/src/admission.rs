@@ -120,3 +120,41 @@ mod tests {
         fs::remove_dir(dir).unwrap();
     }
 }
+
+impl Admissions {
+    /// Stable, domain-separated scope digest supplied by the application.
+    pub fn checkpoint(&self, scope: u128) -> io::Result<Option<Vec<u8>>> {
+        match fs::read(self.dir.join(format!("state-{scope:032x}"))) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Replace before acknowledging progress. Check visit ownership under
+    /// the same serialization guard before allowing a writer to save.
+    pub fn save_checkpoint(&mut self, scope: u128, bytes: &[u8]) -> io::Result<()> {
+        let tmp = self.dir.join("state.pending");
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(tmp, self.dir.join(format!("state-{scope:032x}")))?;
+        self.directory.sync_all()
+    }
+}
+
+#[test]
+fn checkpoints_survive_owner_change_and_incomplete_replace() {
+    let dir = std::env::temp_dir().join(format!("checkpoint-{}", std::process::id()));
+    let mut store = Admissions::open(&dir).unwrap();
+    store.save_checkpoint(1, b"first").unwrap();
+    store.save_checkpoint(1, b"second").unwrap();
+    fs::write(dir.join("state.pending"), b"partial").unwrap();
+    drop(store);
+    let mut store = Admissions::open(&dir).unwrap();
+    assert!(store.consume(1, 100, 1).unwrap());
+    assert_eq!(store.checkpoint(1).unwrap().unwrap(), b"second");
+    assert_eq!(store.checkpoint(2).unwrap(), None);
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
