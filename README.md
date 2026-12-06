@@ -180,6 +180,11 @@ transport and one item, or None at EOF. It reserves space before reading,
 drains in order, timestamps arrival and cancels the reader on drop. Bound the
 transport frame size too. Keep rate limits and authoritative time at consumption.
 
+delivery::OrderedSlot moves a recipient's write state into one publication job.
+Capture the world view, command acknowledgement and durability receipt together.
+Keep consuming input while Running, coalesce missed ticks and recover the state
+with finish before starting another frame. A failed job ends the session.
+
 Delivery::publish_on finishes one encoded revision on a caller-supplied Tokio
 executor. Move the socket into the future, wait for any required durable receipt,
 then validate the current session and policy. Return WriteOutcome::Sent only after

@@ -492,3 +492,65 @@ async fn retained_frames_match_full_rebuild_across_churn_and_withheld_writes() {
         assert_eq!(sparse.local.rows, full.local.rows, "baseline {tick}");
     }
 }
+
+/// Exclusive per-recipient publication state. A running job owns the socket,
+/// subscription and delta baseline. The simulation may keep accepting input.
+/// Capture the frame and acknowledgement together before starting the job.
+pub enum OrderedSlot<T> {
+    Ready(T),
+    Running(tokio::task::JoinSet<Option<T>>),
+}
+
+impl<T: Send + 'static> OrderedSlot<T> {
+    pub fn start(
+        executor: &tokio::runtime::Handle,
+        work: impl std::future::Future<Output = Option<T>> + Send + 'static,
+    ) -> Self {
+        let mut jobs = tokio::task::JoinSet::new();
+        jobs.spawn_on(work, executor);
+        Self::Running(jobs)
+    }
+
+    /// Cancellation safe in select. Dropping the slot aborts unfinished work.
+    /// None is terminal: the caller must close the session.
+    pub async fn finish(&mut self) -> Option<()> {
+        let Self::Running(jobs) = self else { return Some(()) };
+        let value = jobs.join_next().await?.ok()??;
+        *self = Self::Ready(value);
+        Some(())
+    }
+}
+
+#[tokio::test]
+async fn ordered_slot_freezes_ack_and_survives_interrupted_wait() {
+    let mut accepted = 1;
+    let captured = accepted;
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let mut slot = OrderedSlot::start(&tokio::runtime::Handle::current(), async move {
+        wait.await.ok()?;
+        Some(captured)
+    });
+    tokio::select! {
+        biased;
+        _ = slot.finish() => panic!("unfinished frame"),
+        _ = std::future::ready(()) => accepted += 1,
+    }
+    release.send(()).unwrap();
+    slot.finish().await.unwrap();
+    assert!(matches!(slot, OrderedSlot::Ready(1)));
+    assert_eq!(accepted, 2);
+}
+
+#[tokio::test]
+async fn ordered_slot_aborts_on_disconnect_and_propagates_failure() {
+    let handle = tokio::runtime::Handle::current();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let slot = OrderedSlot::start(&handle, async move {
+        std::future::pending::<()>().await;
+        Some(tx)
+    });
+    drop(slot);
+    assert!(tokio::time::timeout(Duration::from_secs(1), rx).await.unwrap().is_err());
+    let mut failed = OrderedSlot::<()>::start(&handle, async { None });
+    assert_eq!(failed.finish().await, None);
+}
