@@ -116,6 +116,7 @@ pub struct Subscription {
     pub(crate) repaired_selection: bool,
     pub(crate) windows: HashMap<u32, (Instant, Instant, [Pose; 2])>,
     owner: Option<u32>,
+    members: Vec<u32>,
     focus: Option<u32>,
     fast_limit: Option<usize>,
     pub(crate) margin: f32,
@@ -172,6 +173,7 @@ impl Subscription {
                 self.focus = None;
             }
             self.poses.clear();
+            self.members.clear();
             self.epoch = None;
             self.owner = Some(id);
         }
@@ -179,9 +181,16 @@ impl Subscription {
     pub(crate) fn contains(&self, id: u32) -> bool {
         self.poses.contains_key(&id)
     }
-    pub(crate) fn retain(&mut self, ids: &HashSet<u32>) {
-        self.focus = self.focus.filter(|id| ids.contains(id));
-        self.poses.retain(|id, _| ids.contains(id))
+    /// Membership is freshly authorized and sorted by the room on every
+    /// publication. Only the removal pass can be skipped for identical IDs.
+    pub(crate) fn retain(&mut self, ids: &[u32]) {
+        self.focus = self.focus.filter(|id| ids.binary_search(id).is_ok());
+        if self.members == ids && self.poses.len() == ids.len() {
+            return;
+        }
+        self.poses.retain(|id, _| ids.binary_search(id).is_ok());
+        self.members.clear();
+        self.members.extend_from_slice(ids);
     }
     pub(crate) fn sample(&mut self, id: u32, p: Pose, now: Instant, interval: Duration) -> Pose {
         let epoch = *self.epoch.get_or_insert(now);
@@ -249,7 +258,7 @@ mod tests {
         assert_eq!(s.sample(1, [20.; 4], t + period, period), [20.; 4]);
         s.sample(1, [20.; 4], t + period, Duration::ZERO);
         assert_eq!(s.sample_interval(1), Some(Duration::ZERO));
-        s.retain(&HashSet::new());
+        s.retain(&[]);
         assert_eq!(s.sample_interval(1), None);
     }
 }

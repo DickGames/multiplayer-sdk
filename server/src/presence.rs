@@ -780,13 +780,13 @@ impl<T> Rooms<T> {
             let ordered = ordered.map(|r| r.0);
             let sorted = ordered.is_some();
             sub.applied_selection = sorted;
-            let mut consider = |id: u32, d: f32| {
+            let mut consider = |id: u32, d: f32, peer: &Peer<T>| {
                 let radius = if sub.contains(id) {
                     g.policy.leave
                 } else {
                     g.policy.enter
                 };
-                if d <= radius && peers.get(&id).is_some_and(|p| Self::visible(viewer, p)) {
+                if d <= radius && Self::visible(viewer, peer) {
                     ids.push(id);
                     if id != v.id && d <= g.policy.near && sub.fast_limit().is_some() {
                         let score =
@@ -801,12 +801,15 @@ impl<T> Rooms<T> {
             };
             if let Some(order) = ordered {
                 for (id, d) in order {
-                    consider(id, d)
+                    if let Some(peer) = peers.get(&id) {
+                        consider(id, d, peer)
+                    }
                 }
             } else {
                 for id in g.candidates(origin) {
-                    if let Some(p) = peers[&id].pose {
-                        consider(id, distance(origin, p))
+                    let peer = &peers[&id];
+                    if let Some(p) = peer.pose {
+                        consider(id, distance(origin, p), peer)
                     }
                 }
             }
@@ -826,13 +829,13 @@ impl<T> Rooms<T> {
                 .collect()
         };
         ids.sort_unstable();
-        let visible: HashSet<_> = ids.iter().copied().collect();
-        sub.retain(&visible);
+        sub.retain(&ids);
         let nearest = sub
             .fast_limit()
             .filter(|&limit| ranked.len() > limit)
             .map(|limit| ranked[..limit].iter().map(|p| p.1).collect::<HashSet<_>>());
-        ids.into_iter()
+        ids.iter()
+            .copied()
             .filter_map(|id| {
                 let p = &peers[&id];
                 let event = p
@@ -844,7 +847,7 @@ impl<T> Rooms<T> {
                     })
                     .filter(|e| {
                         e.signal.2 == 0
-                            || visible.contains(&e.signal.2)
+                            || ids.binary_search(&e.signal.2).is_ok()
                                 && peers
                                     .get(&e.signal.2)
                                     .is_some_and(|p| Self::visible(viewer, p))
