@@ -61,7 +61,10 @@ impl TickWindow {
         let elapsed = now_ms
             .checked_sub(self.last_ms)
             .ok_or(TickError::ClockReversed)?;
-        let credit = self.refill(elapsed);
+        // Banked time from before the last command cannot age a newly
+        // launched motor. Expire that surplus when switching to neutral.
+        let since_input = (now_ms - self.last_input_ms).saturating_mul(u64::from(self.hz));
+        let credit = self.refill(elapsed).min(since_input);
         self.last_ms = now_ms;
         self.credit = credit % 1000;
         Ok((credit / 1000) as u32)
@@ -132,7 +135,7 @@ mod tests {
     }
     #[test]
     fn neutral_time_survives_handoff_without_false_ack_or_double_spending() {
-        let mut w = TickWindow::new(60, 30, 1, 0);
+        let mut w = TickWindow::new(60, 30, 30, 0);
         let mut n = 0;
         w.apply(&mut n, 0, 1, &[1], add).unwrap();
         w.apply(&mut n, 290, 1, &[1], add).unwrap();
