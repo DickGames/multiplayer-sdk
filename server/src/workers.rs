@@ -2,7 +2,7 @@
 //! committed checkpoint. Each request includes all state, so losing a pipe
 //! cannot lose accepted input or leave a writable replica behind.
 use crate::authority::{Authority, Owner};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
     path::PathBuf,
@@ -95,7 +95,59 @@ enum Channel {
     #[cfg(feature = "remote")]
     Remote(Box<crate::remote::Socket>),
 }
+// Simulation requests carry a complete checkpoint. Equivalent sockets on
+// the same host can process them independently. Dictionary traffic stays pinned.
+#[derive(Default)]
+struct Routes {
+    groups: Vec<(Vec<u64>, AtomicU64)>,
+}
+impl Routes {
+    #[cfg(any(feature = "remote", test))]
+    fn new(addresses: &[String]) -> Self {
+        let mut routes = Self::default();
+        for (i, addr) in addresses.iter().enumerate() {
+            let lanes = match routes
+                .groups
+                .iter_mut()
+                .find(|(v, _)| addresses[v[0] as usize - 1] == *addr)
+            {
+                Some((v, _)) => v,
+                None => {
+                    routes.groups.push(Default::default());
+                    &mut routes.groups.last_mut().unwrap().0
+                }
+            };
+            lanes.push(i as u64 + 1);
+        }
+        routes
+    }
+    fn select(&self, owner: u64) -> u64 {
+        if self.groups.is_empty() {
+            return owner;
+        }
+        let Some((lanes, next)) = self.groups.get(owner.wrapping_sub(1) as usize) else {
+            return 0;
+        };
+        lanes[next.fetch_add(1, Relaxed) as usize % lanes.len()]
+    }
+}
+#[test]
+fn simulation_routes_keep_endpoint_identity() {
+    let r = Routes::new(&["a".into(), "b".into(), "a".into()]);
+    assert_eq!(
+        [
+            r.select(1),
+            r.select(2),
+            r.select(1),
+            r.select(1),
+            r.select(3)
+        ],
+        [1, 2, 3, 1, 0]
+    );
+    assert_eq!(Routes::default().select(2), 2);
+}
 pub struct Pool {
+    routes: Routes,
     #[cfg(feature = "remote")]
     remote: Vec<crate::remote::Lane>,
     counters: [AtomicU64; 6],
@@ -109,6 +161,7 @@ impl Pool {
         Self {
             #[cfg(feature = "remote")]
             remote: Vec::new(),
+            routes: Default::default(),
             counters: Default::default(),
             program,
             argument: argument.into(),
@@ -130,6 +183,7 @@ impl Pool {
             "expected 1..64 remote lanes"
         );
         let mut pool = Self::new(PathBuf::new(), role, endpoints.len(), deadline);
+        pool.routes = Routes::new(&endpoints);
         pool.remote = endpoints
             .into_iter()
             .map(|addr| crate::remote::Lane::new(addr, connector.clone(), build, role))
@@ -141,6 +195,15 @@ impl Pool {
         let [raw, packed, timeouts, errors, queued, replies] =
             self.counters.each_ref().map(|v| v.swap(0, Relaxed));
         serde_json::json!({"rawBytes":raw,"packedBytes":packed,"replyBytes":replies,"timeouts":timeouts,"queueTimeouts":queued,"errors":errors})
+    }
+    /// Number of distinct simulation owners for Stream::step. Repeating an
+    /// endpoint adds transport capacity without changing its logical owner.
+    pub fn simulation_count(&self) -> usize {
+        if self.routes.groups.is_empty() {
+            self.count()
+        } else {
+            self.routes.groups.len()
+        }
     }
     pub fn count(&self) -> usize {
         self.lanes.len()
@@ -312,7 +375,10 @@ impl<S: Clone + Serialize + DeserializeOwned, C: Clone + Serialize> Stream<S, C>
                 input: &input,
             })
             .ok()?;
-            let reply = pool.exchange(candidate.worker, &data, None).await.ok()?;
+            let reply = pool
+                .exchange(pool.routes.select(candidate.worker), &data, None)
+                .await
+                .ok()?;
             let r: ResultFrame<S, R> = serde_json::from_slice(&reply).ok()?;
             (r.owner == candidate && r.tick == tick && r.sequence == sequence).then_some(r)
         };

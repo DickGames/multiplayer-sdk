@@ -244,3 +244,8 @@ paths immutable for the listener lifetime. The coordinator retains all
 commit authority. On disconnect discard the entire channel, dictionary and
 partial reply. Reconnection runs in the background across short deadlines.
 Restart processes to rotate trust roots and terminate existing sessions.
+
+For checkpointed simulation, assign Stream::step owners from 1 through
+Pool::simulation_count() in first endpoint order. Repeating an identical remote
+address adds round-robin connections to that owner. Pool::count() still counts
+physical lanes for dictionary-based exchanges, which require socket affinity.
