@@ -6,6 +6,16 @@ use std::{
     time::{Duration, Instant},
 };
 pub type Pose = [f32; 4];
+
+/// Optional negotiated envelope. Payloads and decisions are game-defined.
+/// The inner snapshot remains compatible with the existing row delta codec.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionFrame<F, A> {
+    pub frame: F,
+    pub actions: A,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
@@ -318,6 +328,17 @@ impl<T> Rooms<T> {
     }
     /// Invalid actions are ignored without interrupting movement. Invalid poses fail closed.
     pub fn update(&mut self, v: &Visit, input: Input, now: Instant) -> bool {
+        self.update_checked(v, input, now, |_, _, _| true)
+    }
+    /// Apply host policy inside the room update, after visibility checks.
+    /// Recheck both parties at acceptance. Decline and release remain possible.
+    pub fn update_checked(
+        &mut self,
+        v: &Visit,
+        input: Input,
+        now: Instant,
+        allow: impl Fn(&str, Pose, Option<Pose>) -> bool,
+    ) -> bool {
         let Some(peers) = self
             .rooms
             .get_mut(&v.room)
@@ -366,6 +387,11 @@ impl<T> Rooms<T> {
         {
             return true;
         }
+        if !matches!(a.code.as_str(), "release" | "accept" | "decline")
+            && !allow(&a.code, pose, peers.get(&a.target).and_then(|p| p.pose))
+        {
+            return true;
+        }
         let mut kind = Kind::Signal;
         let mut ttl = self.ttl;
         if let Some(rules) = &self.pairs {
@@ -396,6 +422,13 @@ impl<T> Rooms<T> {
                 }
                 if a.code == "decline" {
                     peers.get_mut(&a.target).unwrap().event = None;
+                    return true;
+                }
+                let Some(other) = peers[&a.target].pose else {
+                    return true;
+                };
+                if !allow(&e.signal.1, pose, Some(other)) || !allow(&e.signal.1, other, Some(pose))
+                {
                     return true;
                 }
                 let lifetime = rules.lifetimes[&e.signal.1];
@@ -517,6 +550,33 @@ mod tests {
             serde_json::json!({"pose":[0,0,0,0],"code":code,"target":target,"invite":invite}),
         )
         .unwrap()
+    }
+    #[test]
+    fn host_policy_blocks_publication_and_rechecks_consent() {
+        let mut r = Rooms::new(4, Duration::ZERO, Duration::from_secs(4), &["wave"]).with_pairs(
+            &["pairing"],
+            Duration::from_secs(5),
+            Duration::from_secs(3),
+            |_, _| true,
+        );
+        let a = r.join("x", 1);
+        let b = r.join("x", 2);
+        let now = Instant::now();
+        r.update(&b, Input::Move([0.; 4]), now);
+        assert!(r.update_checked(&a, act("wave", 0), now, |_, _, _| false));
+        assert!(r.snapshot(&b, now).iter().all(|row| row.3.is_none()));
+        r.update(&a, act("pairing", b.id), now);
+        let seq = r
+            .snapshot(&b, now)
+            .iter()
+            .find_map(|row| row.3.map(|s| s.0))
+            .unwrap();
+        r.update_checked(&b, reply("accept", a.id, seq), now, |_, _, _| false);
+        assert!(
+            r.snapshot(&b, now)
+                .iter()
+                .any(|row| row.3.is_some_and(|s| s.1 == "pairing"))
+        );
     }
     #[test]
     fn metadata_follows_the_live_visit_only() {
@@ -729,6 +789,13 @@ mod tests {
 }
 
 impl Input {
+    /// Replace predicted movement with the host-approved pose before replication.
+    pub fn set_pose(&mut self, pose: Pose) {
+        match self {
+            Self::Move(p) => *p = pose,
+            Self::Act(a) => a.pose = pose,
+        }
+    }
     pub fn pose(&self) -> &Pose {
         match self {
             Self::Move(p) => p,

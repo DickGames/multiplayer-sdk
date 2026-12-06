@@ -119,3 +119,5 @@ socket and pass parsed packets to read. Treat returned snapshots as immutable.
 A gap or invalid patch clears the decoder and throws. Reconnect or request a
 full replacement before applying further patches. Clear displayed peers on
 disconnect. Never log raw packets containing credentials or private fields.
+
+Presence hosts may negotiate ActionFrame<F,A> in the welcome message. Wrap the existing frame and game-specific intent or receipt only after negotiation. The browser helpers in sdk/browser/action-frame.js preserve the inner row codec. Rooms::update_checked applies a host predicate to signals, invitations and both actors at acceptance. Decline and release remain available. Validate or replace movement with Input::set_pose before calling it. The SDK does not infer terrain or trust client permissions.
