@@ -20,3 +20,4 @@ pub mod spatial;
 mod varint;
 #[cfg(feature="remote")]
 pub mod remote;
+pub mod checkpoints;
