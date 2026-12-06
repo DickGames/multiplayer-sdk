@@ -2,10 +2,61 @@
 //! Filter private fields and audience BEFORE encoding. Drop on failed writes.
 use serde_json::{Value, json};
 
-#[derive(Default)]
-pub struct RowStream {
+use std::sync::Arc;
+/// Immutable shared fields avoid copying unchanged strings and structured
+/// metadata into every observer baseline. Authorization remains per recipient.
+#[derive(Clone, Debug)]
+pub enum Field {
+    Owned(Value),
+    Shared(Arc<Value>),
+}
+impl Field {
+    pub fn shared(value: Value) -> Self {
+        Self::Shared(Arc::new(value))
+    }
+    pub fn value(&self) -> &Value {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(v) => v,
+        }
+    }
+}
+impl PartialEq for Field {
+    fn eq(&self, other: &Self) -> bool {
+        matches!((self,other),(Self::Shared(a),Self::Shared(b)) if Arc::ptr_eq(a,b))
+            || self.value() == other.value()
+    }
+}
+impl serde::Serialize for Field {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.value().serialize(s)
+    }
+}
+pub(crate) trait Column: serde::Serialize + PartialEq {
+    fn json(&self) -> &Value;
+}
+impl Column for Value {
+    fn json(&self) -> &Value {
+        self
+    }
+}
+impl Column for Field {
+    fn json(&self) -> &Value {
+        self.value()
+    }
+}
+
+pub struct RowStream<F = Value> {
     pub(crate) revision: u32,
-    pub(crate) rows: Vec<Vec<Value>>,
+    pub(crate) rows: Vec<Vec<F>>,
+}
+impl<F> Default for RowStream<F> {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            rows: Vec::new(),
+        }
+    }
 }
 impl RowStream {
     /// Column zero is a unique unsigned 32-bit ID. Membership edits precede field patches.
@@ -22,16 +73,21 @@ impl RowStream {
     ) -> Result<Value, &'static str> {
         self.encode_inner(rows, Some(column)).map(|v| v.0)
     }
+}
+impl<F> RowStream<F> {
     pub(crate) fn encode_inner(
         &mut self,
-        rows: Vec<Vec<Value>>,
+        rows: Vec<Vec<F>>,
         components: Option<usize>,
-    ) -> Result<(Value, Self), &'static str> {
+    ) -> Result<(Value, Self), &'static str>
+    where
+        F: Column,
+    {
         let mut ids = std::collections::HashSet::with_capacity(rows.len());
         for row in &rows {
             let id = row
                 .first()
-                .and_then(Value::as_u64)
+                .and_then(|v| v.json().as_u64())
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or("Expected unsigned row ID")?;
             if !ids.insert(id) {
@@ -49,11 +105,11 @@ impl RowStream {
         let old_ids = (changed && !reset).then(|| {
             self.rows
                 .iter()
-                .map(|r| r[0].as_u64().unwrap() as u32)
+                .map(|r| r[0].json().as_u64().unwrap() as u32)
                 .collect::<std::collections::HashSet<_>>()
         });
         let mut retained = self.rows.iter().enumerate().filter_map(|(index, row)| {
-            if changed && !ids.contains(&(row[0].as_u64().unwrap() as u32)) {
+            if changed && !ids.contains(&(row[0].json().as_u64().unwrap() as u32)) {
                 removed.push(index);
                 None
             } else {
@@ -65,7 +121,7 @@ impl RowStream {
             for (index, new) in rows.iter().enumerate() {
                 if old_ids
                     .as_ref()
-                    .is_some_and(|set| !set.contains(&(new[0].as_u64().unwrap() as u32)))
+                    .is_some_and(|set| !set.contains(&(new[0].json().as_u64().unwrap() as u32)))
                 {
                     added.push((index, new));
                     continue;
@@ -87,7 +143,7 @@ impl RowStream {
                         patch.push(Value::from(index))
                     }
                     if components == Some(column) {
-                        if let (Some(x), Some(y)) = (a.as_array(), b.as_array()) {
+                        if let (Some(x), Some(y)) = (a.json().as_array(), b.json().as_array()) {
                             if x.len() == y.len() && x.len() > 2 {
                                 let mut changes =
                                     x.iter().zip(y).enumerate().filter(|(_, (a, b))| a != b);
@@ -102,7 +158,7 @@ impl RowStream {
                         }
                     }
                     patch.push(Value::from(column));
-                    patch.push(b.clone());
+                    patch.push(b.json().clone());
                 }
                 if !patch.is_empty() {
                     patches.push(Value::Array(patch))
@@ -137,6 +193,24 @@ impl RowStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_fields_match_owned_values_and_revoke_immediately() {
+        let mut s = RowStream::<Field>::default();
+        let token = Field::shared(json!("private"));
+        let row = |v| vec![vec![Field::Owned(json!(1)), v]];
+        let first = s.encode_inner(row(token.clone()), None).unwrap().0;
+        assert_eq!(first["rows"], json!([[1, "private"]]));
+        let same = s
+            .encode_inner(row(Field::Owned(json!("private"))), None)
+            .unwrap()
+            .0;
+        assert_eq!(same["patch"], json!([]));
+        let revoke = s
+            .encode_inner(row(Field::Owned(Value::Null)), None)
+            .unwrap()
+            .0;
+        assert_eq!(revoke["patch"], json!([[0, 1, null]]));
+    }
     #[test]
     fn single_component_and_full_fallback() {
         let mut s = RowStream::default();

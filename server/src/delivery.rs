@@ -2,7 +2,7 @@
 //! Supply only authorized rows. Keep one Delivery per ordered socket, tied
 //! to one pool. Drop it on cancelled publication or failed socket write.
 use crate::{
-    rows::RowStream,
+    rows::{Field, RowStream},
     workers::{Pool, serve_frames},
 };
 use serde_json::Value;
@@ -18,8 +18,8 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 pub struct Delivery {
     id: u64,
     serial: u64,
-    local: RowStream,
-    previous: RowStream,
+    local: RowStream<Field>,
+    previous: RowStream<Field>,
     discard: bool,
     retry: Option<Instant>,
     remote: bool,
@@ -40,6 +40,22 @@ impl Delivery {
         &mut self,
         pool: &Pool,
         rows: Rows,
+        column: usize,
+    ) -> Result<String, &'static str> {
+        self.encode_fields(
+            pool,
+            rows.into_iter()
+                .map(|r| r.into_iter().map(Field::Owned).collect())
+                .collect(),
+            column,
+        )
+        .await
+    }
+    /// Encode a mix of shared immutable columns and per-publication values.
+    pub async fn encode_fields(
+        &mut self,
+        pool: &Pool,
+        rows: Vec<Vec<Field>>,
         column: usize,
     ) -> Result<String, &'static str> {
         if pool.count() > 0 && self.retry.is_none_or(|t| Instant::now() >= t) {
@@ -148,7 +164,7 @@ fn request(
     base: u32,
     discard: bool,
     column: usize,
-    rows: &Rows,
+    rows: &[Vec<Field>],
 ) -> Result<(Vec<u8>, Vec<usize>), &'static str> {
     let mut bytes = format!("[{id},{n},{base},{discard},{column},[").into_bytes();
     let mut ends = Vec::new();

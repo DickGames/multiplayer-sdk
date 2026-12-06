@@ -91,7 +91,7 @@ pub(crate) fn serve_frames(mut reply: impl FnMut(&[u8]) -> io::Result<Vec<u8>>) 
 }
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub struct Pool {
-    counters: [AtomicU64; 5],
+    counters: [AtomicU64; 6],
     program: PathBuf,
     argument: String,
     lanes: Vec<Mutex<Option<(Child, crate::dictionary::Dictionary)>>>,
@@ -109,9 +109,9 @@ impl Pool {
     }
     /// Aggregate successful request payload sizes and failures. No row content.
     pub fn take_delivery_stats(&self) -> serde_json::Value {
-        let [raw, packed, timeouts, errors, queued] =
+        let [raw, packed, timeouts, errors, queued, replies] =
             self.counters.each_ref().map(|v| v.swap(0, Relaxed));
-        serde_json::json!({"rawBytes":raw,"packedBytes":packed,"timeouts":timeouts,"queueTimeouts":queued,"errors":errors})
+        serde_json::json!({"rawBytes":raw,"packedBytes":packed,"replyBytes":replies,"timeouts":timeouts,"queueTimeouts":queued,"errors":errors})
     }
     pub fn count(&self) -> usize {
         self.lanes.len()
@@ -192,6 +192,7 @@ impl Pool {
         if ends.is_some() {
             self.counters[0].fetch_add(raw as u64, Relaxed);
             self.counters[1].fetch_add(bytes.len() as u64, Relaxed);
+            self.counters[5].fetch_add(result.len() as u64, Relaxed);
         }
         *lane = Some((child, dictionary));
         Ok(result)
