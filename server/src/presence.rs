@@ -1,6 +1,6 @@
 //! Spatial worlds or bounded instances with transient, allowlisted actions. The host authenticates
 //! connections, supplies display metadata and chooses the room and action set.
-use crate::cells::{distance, Grid, Interest, Subscription};
+use crate::cells::{Grid, Interest, Subscription, distance};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -138,9 +138,11 @@ impl<T> Rooms<T> {
         let reserved =
             |s: &str| matches!(s, "accept" | "decline" | "release") || s.starts_with("pair:");
         assert!(self.codes.iter().all(|c| !reserved(c)));
-        assert!(codes
-            .iter()
-            .all(|c| !c.is_empty() && !reserved(c) && !self.codes.contains(*c)));
+        assert!(
+            codes
+                .iter()
+                .all(|c| !c.is_empty() && !reserved(c) && !self.codes.contains(*c))
+        );
         self.pairs = Some(PairRules {
             lead: Duration::ZERO,
             lifetimes: codes
@@ -741,6 +743,21 @@ impl<T> Rooms<T> {
         sub: &mut Subscription,
         selection: Option<crate::spatial::Selection>,
     ) -> Vec<(u32, &'a T, Pose, Option<&'a Signal>)> {
+        self.project_selected(v, now, sub, selection, |id, meta, pose, signal, _| {
+            (id, meta, pose, signal)
+        })
+    }
+    /// Project authorized rows during the same traversal. The display pose
+    /// can lag. The final argument contains current viewer and peer poses
+    /// only for distinct visible peers with both positions available.
+    pub fn project_selected<'a, R>(
+        &'a self,
+        v: &Visit,
+        now: Instant,
+        sub: &mut Subscription,
+        selection: Option<crate::spatial::Selection>,
+        mut project: impl FnMut(u32, &'a T, Pose, Option<&'a Signal>, Option<(Pose, Pose)>) -> R,
+    ) -> Vec<R> {
         sub.applied_selection = false;
         sub.repaired_selection = false;
         sub.windows.clear();
@@ -867,7 +884,12 @@ impl<T> Rooms<T> {
                         },
                     );
                 }
-                Some((id, &p.meta, pose, event))
+                let live = if id == v.id {
+                    None
+                } else {
+                    viewer.pose.zip(p.pose)
+                };
+                Some(project(id, &p.meta, pose, event, live))
             })
             .collect()
     }
@@ -910,10 +932,11 @@ mod tests {
             .find_map(|row| row.3.map(|s| s.0))
             .unwrap();
         r.update_checked(&b, reply("accept", a.id, seq), now, |_, _, _| false);
-        assert!(r
-            .snapshot(&b, now)
-            .iter()
-            .any(|row| row.3.is_some_and(|s| s.1 == "pairing")));
+        assert!(
+            r.snapshot(&b, now)
+                .iter()
+                .any(|row| row.3.is_some_and(|s| s.1 == "pairing"))
+        );
     }
     #[test]
     fn metadata_follows_the_live_visit_only() {
@@ -1211,10 +1234,10 @@ mod tests {
         assert!(r.snapshot(&f, t)[0].3.is_none());
         r.leave(&a);
         assert!(r.snapshot(&c, t).is_empty());
-        assert!(serde_json::from_str::<Input>(
-            r#"{"pose":[0,0,0,0],"code":"a","target":0,"text":"x"}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<Input>(r#"{"pose":[0,0,0,0],"code":"a","target":0,"text":"x"}"#)
+                .is_err()
+        );
     }
 }
 
@@ -1333,6 +1356,27 @@ mod spatial_tests {
         assert!(r.grids.is_empty());
     }
     #[test]
+    fn projection_keeps_live_authorization_separate_from_sampled_pose() {
+        let mut r = world();
+        let t = Instant::now();
+        let a = join(&mut r, "a");
+        let b = join(&mut r, "b");
+        r.update(&a, Input::Move([0.; 4]), t);
+        r.update(&b, Input::Move([1., 0., 0., 0.]), t);
+        let mut sub = Subscription::with_fast_limit(0);
+        r.subscribed(&a, t, &mut sub);
+        r.update(&b, Input::Move([3., 0., 0., 0.]), t);
+        let rows = r.project_selected(&a, t, &mut sub, None, |id, _, pose, _, live| {
+            (id, pose[0], live.map(|(_, p)| p[0]))
+        });
+        assert_eq!(rows, vec![(a.id, 0., None), (b.id, 1., Some(3.))]);
+        r.set_block("b", "a", true);
+        assert_eq!(
+            r.project_selected(&a, t, &mut sub, None, |id, _, _, _, _| id),
+            vec![a.id]
+        );
+    }
+    #[test]
     fn focus_promotes_one_visible_peer_without_granting_membership() {
         let mut r = world();
         let t = Instant::now();
@@ -1402,10 +1446,11 @@ mod spatial_tests {
             Some(Duration::from_millis(500))
         );
         assert_eq!(sub.sample_interval(visits[2].id), Some(Duration::ZERO));
-        assert!(r
-            .subscribed(&visits[0], t + Duration::from_millis(500), &mut sub)
-            .iter()
-            .all(|r| r.2[3] == 1.));
+        assert!(
+            r.subscribed(&visits[0], t + Duration::from_millis(500), &mut sub)
+                .iter()
+                .all(|r| r.2[3] == 1.)
+        );
     }
     #[test]
     fn seam_hysteresis_far_cadence_immediate_privacy_and_teleport() {

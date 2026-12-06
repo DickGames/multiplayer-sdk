@@ -11,6 +11,42 @@ pub enum Field {
     Owned(Value),
     Shared(Arc<Value>),
 }
+/// Share exact serialized vectors across recipients sampling the same source
+/// at different times. Eviction only changes allocation, never the value.
+#[derive(Clone, Default)]
+pub struct RecentVectors<const N: usize> {
+    entries: std::collections::VecDeque<([u32; N], Field)>,
+}
+impl<const N: usize> RecentVectors<N> {
+    pub fn record(&mut self, vector: [f32; N], limit: usize) {
+        let bits = vector.map(f32::to_bits);
+        if self.entries.front().is_none_or(|e| e.0 != bits) {
+            self.entries
+                .push_front((bits, Field::shared(json!(vector.as_slice()))));
+        }
+        self.entries.truncate(limit);
+    }
+    pub fn field(&self, vector: [f32; N]) -> Field {
+        let bits = vector.map(f32::to_bits);
+        self.entries
+            .iter()
+            .find(|e| e.0 == bits)
+            .map(|e| e.1.clone())
+            .unwrap_or_else(|| Field::Owned(json!(vector.as_slice())))
+    }
+}
+#[test]
+fn recent_vectors_share_exact_samples_and_rebuild_evictions() {
+    let mut cache = RecentVectors::default();
+    cache.record([1., 2.], 2);
+    let old = cache.field([1., 2.]);
+    cache.record([3., 4.], 2);
+    assert!(
+        matches!((&old,cache.field([1.,2.])),(Field::Shared(a),Field::Shared(b)) if Arc::ptr_eq(a,&b))
+    );
+    cache.record([5., 6.], 2);
+    assert_eq!(old, cache.field([1., 2.]));
+}
 impl Field {
     pub fn shared(value: Value) -> Self {
         Self::Shared(Arc::new(value))
@@ -123,20 +159,27 @@ impl<F> RowStream<F> {
     where
         F: Column,
     {
-        let mut ids = std::collections::HashSet::with_capacity(rows.len());
-        for row in &rows {
-            let id = row
-                .first()
-                .and_then(|v| v.json().as_u64())
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or("Expected unsigned row ID")?;
-            if !ids.insert(id) {
-                return Err("Duplicate row ID");
+        // Equal ID columns inherit the validated baseline's uniqueness.
+        let changed = rows.len() != self.rows.len()
+            || rows
+                .iter()
+                .zip(&self.rows)
+                .any(|(a, b)| a.first() != b.first());
+        let mut ids = std::collections::HashSet::new();
+        if changed {
+            ids.reserve(rows.len());
+            for row in &rows {
+                let id = row
+                    .first()
+                    .and_then(|v| v.json().as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("Expected unsigned row ID")?;
+                if !ids.insert(id) {
+                    return Err("Duplicate row ID");
+                }
             }
         }
         let revision = self.revision.wrapping_add(1);
-        let changed =
-            rows.len() != self.rows.len() || rows.iter().zip(&self.rows).any(|(a, b)| a[0] != b[0]);
         let mut reset = self.revision == 0 || revision == 0;
         let mut removed = Vec::new();
         let mut added = Vec::new();

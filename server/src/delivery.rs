@@ -33,6 +33,11 @@ impl Delivery {
         }
         self.local = std::mem::take(&mut self.previous);
     }
+    /// Release the rollback baseline once the socket accepts the frame.
+    /// Do not discard a committed publication.
+    pub fn commit(&mut self) {
+        self.previous = RowStream::default();
+    }
     pub fn delegated(&self) -> bool {
         self.remote
     }
