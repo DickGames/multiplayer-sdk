@@ -91,7 +91,7 @@ pub(crate) fn serve_frames(mut reply: impl FnMut(&[u8]) -> io::Result<Vec<u8>>) 
 }
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub struct Pool {
-    counters: [AtomicU64; 4],
+    counters: [AtomicU64; 5],
     program: PathBuf,
     argument: String,
     lanes: Vec<Mutex<Option<(Child, crate::dictionary::Dictionary)>>>,
@@ -109,8 +109,9 @@ impl Pool {
     }
     /// Aggregate successful request payload sizes and failures. No row content.
     pub fn take_delivery_stats(&self) -> serde_json::Value {
-        let [raw, packed, timeouts, errors] = self.counters.each_ref().map(|v| v.swap(0, Relaxed));
-        serde_json::json!({"rawBytes":raw,"packedBytes":packed,"timeouts":timeouts,"errors":errors})
+        let [raw, packed, timeouts, errors, queued] =
+            self.counters.each_ref().map(|v| v.swap(0, Relaxed));
+        serde_json::json!({"rawBytes":raw,"packedBytes":packed,"timeouts":timeouts,"queueTimeouts":queued,"errors":errors})
     }
     pub fn count(&self) -> usize {
         self.lanes.len()
@@ -148,7 +149,19 @@ impl Pool {
             .and_then(|i| i.checked_sub(1))
             .and_then(|i| self.lanes.get(i))
             .ok_or(io::ErrorKind::InvalidInput)?;
-        let mut lane = index.lock().await;
+        // Reserve at least half the deadline for the exchange. Expiring
+        // before touching a pipe preserves the child and its dictionary.
+        // Simulation has its own checkpoint and deadline policy.
+        let mut lane = if ends.is_some() {
+            timeout(self.deadline / 2, index.lock())
+                .await
+                .map_err(|_| {
+                    self.counters[4].fetch_add(1, Relaxed);
+                    io::Error::from(io::ErrorKind::TimedOut)
+                })?
+        } else {
+            index.lock().await
+        };
         // Take the pipe out of circulation until the full reply arrives.
         // Timeout or cancellation kills the child instead of reusing a partial frame.
         let (mut child, mut dictionary) = match lane.take() {
@@ -280,6 +293,23 @@ mod tests {
     fn add(s: &mut u32, n: u32) -> u32 {
         *s += n;
         *s
+    }
+    #[tokio::test]
+    async fn queue_expiry_does_not_start_or_replace_a_child() {
+        let pool = super::Pool::new(
+            "missing".into(),
+            "unused",
+            1,
+            std::time::Duration::from_millis(80),
+        );
+        let lane = pool.lanes[0].lock().await;
+        let err = pool.exchange_timed(1, b"test", &[]).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(lane.is_none());
+        let stats = pool.take_delivery_stats();
+        assert_eq!(stats["queueTimeouts"], 1);
+        assert_eq!(stats["timeouts"], 1);
+        assert_eq!(pool.take_delivery_stats()["queueTimeouts"], 0);
     }
     #[tokio::test]
     async fn failed_lane_retries_once_and_cools_down() {
