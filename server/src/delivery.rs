@@ -20,11 +20,41 @@ pub struct Delivery {
     serial: u64,
     local: RowStream<Field>,
     previous: RowStream<Field>,
+    spare: Vec<Vec<Field>>,
     discard: bool,
     retry: Option<Instant>,
     remote: bool,
 }
+/// Reuse only empty storage from committed publications. No prior field,
+/// including authorization-dependent values, is inherited by a new row.
+pub struct FieldRows {
+    rows: Vec<Vec<Field>>,
+    used: usize,
+}
+impl FieldRows {
+    pub fn push<const N: usize>(&mut self, fields: [Field; N]) {
+        if self.used == self.rows.len() {
+            self.rows.push(Vec::with_capacity(N));
+        }
+        self.rows[self.used].extend(fields);
+        self.used += 1;
+    }
+    pub fn finish(mut self) -> Vec<Vec<Field>> {
+        self.rows.truncate(self.used);
+        self.rows
+    }
+}
 impl Delivery {
+    pub fn begin_rows(&mut self, count: usize) -> FieldRows {
+        let mut rows = std::mem::take(&mut self.spare);
+        if count < rows.capacity() / 4 {
+            rows.truncate(count);
+            rows.shrink_to_fit();
+        }
+        rows.reserve(count.saturating_sub(rows.len()));
+        FieldRows { rows, used: 0 }
+    }
+
     /// Call exactly once if the last encoded frame was withheld. The next
     /// delta must still refer to the last frame that reached the socket.
     pub fn discard(&mut self) {
@@ -36,7 +66,10 @@ impl Delivery {
     /// Release the rollback baseline once the socket accepts the frame.
     /// Do not discard a committed publication.
     pub fn commit(&mut self) {
-        self.previous = RowStream::default();
+        self.spare = std::mem::take(&mut self.previous).rows;
+        for row in &mut self.spare {
+            row.clear();
+        }
     }
     pub fn delegated(&self) -> bool {
         self.remote
@@ -247,4 +280,23 @@ mod tests {
             serde_json::json!({"rev":4,"patch":[]})
         );
     }
+}
+
+#[test]
+fn committed_storage_reuses_capacity_without_replaying_private_fields() {
+    let mut delivery = Delivery::default();
+    let mut rows = delivery.begin_rows(2);
+    rows.push([Field::Owned(1.into()), Field::shared("private".into())]);
+    rows.push([Field::Owned(2.into()), Field::Owned(Value::Null)]);
+    delivery.previous.rows = rows.finish();
+    let ptr = delivery.previous.rows[0].as_ptr();
+    delivery.commit();
+    let mut rows = delivery.begin_rows(1);
+    rows.push([Field::Owned(3.into())]);
+    let rows = rows.finish();
+    assert_eq!(rows[0].as_ptr(), ptr);
+    assert_eq!(
+        serde_json::to_value(rows).unwrap(),
+        serde_json::json!([[3]])
+    );
 }
