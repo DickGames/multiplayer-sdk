@@ -288,7 +288,7 @@ export function rowStream() {
       }
       if(packet.vectors!==undefined){
         const v=packet.vectors
-        if(!Array.isArray(v)||v.length!==2||!uint(v[0])||!v[0]||typeof v[1]!=='string')invalid()
+        if(!Array.isArray(v)||v.length!==3||v[2]!=='xor1'||!uint(v[0])||!v[0]||typeof v[1]!=='string')invalid()
         const column=v[0]
         let raw
         try{raw=atob(v[1])}catch{invalid()}
@@ -297,16 +297,20 @@ export function rowStream() {
         for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i)
         const view=new DataView(bytes.buffer)
         let pos=0,slot=-1,patch=0,insert=0
-        while(pos<bytes.length){
+        const bits=new DataView(new ArrayBuffer(4))
+        function readUint(){
           let gap=0
           for(let shift=0;;shift+=7){
             if(pos>=bytes.length||shift>28)invalid()
             const b=bytes[pos++]
             if(shift===28&&b>15)invalid()
             gap+=(b&127)*2**shift
-            if(b<128)break
+            if(b<128)return gap
           }
-          slot+=1+gap
+        }
+        while(pos<bytes.length){
+          const header=readUint()
+          slot+=1+(header>>>1)
           while(packet.patch[patch]?.[0]<slot)patch++
           while(packet.insert?.[insert]?.[0]<slot)insert++
           if(slot>=next.length||packet.insert?.[insert]?.[0]===slot)invalid()
@@ -317,11 +321,20 @@ export function rowStream() {
           if(!Array.isArray(base)||base.length>8||!mask||mask>=2**base.length)invalid()
           const row=mixed?next[slot]:(next[slot]=next[slot].slice()),values=row[column]=base.slice()
           for(let i=0;i<base.length;i++)if(mask&(1<<i)){
-            if(pos+4>bytes.length)invalid()
-            const n=view.getFloat32(pos,true)
+            let n
+            if(header&1){
+              const old=base[i]
+              if(!Number.isFinite(old)||Math.fround(old)!==old)invalid()
+              bits.setFloat32(0,old||0)
+              bits.setUint32(0,bits.getUint32(0)^readUint())
+              n=bits.getFloat32(0)
+            }else{
+              if(pos+4>bytes.length)invalid()
+              n=view.getFloat32(pos,true)
+              pos+=4
+            }
             if(!Number.isFinite(n))invalid()
             values[i]=n
-            pos+=4
           }
         }
       }

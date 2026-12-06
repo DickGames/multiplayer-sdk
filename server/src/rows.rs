@@ -1,7 +1,7 @@
 //! Per-recipient deltas for ordered JSON rows on a reliable socket.
 //! Filter private fields and audience BEFORE encoding. Drop on failed writes.
-use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::{Value, json};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde_json::{json, Value};
 
 use std::sync::Arc;
 /// Immutable shared fields avoid copying unchanged strings and structured
@@ -102,7 +102,13 @@ fn vector_delta(a: &Value, b: &Value, slot: u32, out: &mut Vec<u8>) -> bool {
         return false;
     }
     let mut mask = 0u8;
+    if slot > u32::MAX / 2 {
+        return false;
+    }
     let mut values = [0f32; 8];
+    let mut deltas = [0u32; 8];
+    let mut cost = 0usize;
+    let mut relative = true;
     for (i, (old, new)) in x.iter().zip(y).enumerate() {
         if old == new {
             continue;
@@ -117,15 +123,33 @@ fn vector_delta(a: &Value, b: &Value, slot: u32, out: &mut Vec<u8>) -> bool {
         }
         mask |= 1 << i;
         values[i] = f;
+        if let Some(prev) = old.as_f64().filter(|v| (*v as f32) as f64 == *v) {
+            // JSON may normalize negative zero when forwarding a baseline.
+            let bits = if prev == 0.0 {
+                0
+            } else {
+                (prev as f32).to_bits()
+            };
+            let delta = bits ^ f.to_bits();
+            deltas[i] = delta;
+            cost += ((32 - delta.leading_zeros()).max(1) + 6) as usize / 7;
+        } else {
+            relative = false;
+        }
     }
     if mask == 0 {
         return false;
     }
-    crate::varint::put(slot, out);
+    relative &= cost < 4 * mask.count_ones() as usize;
+    crate::varint::put(slot * 2 + u32::from(relative), out);
     out.push(mask);
     for (i, f) in values.iter().enumerate() {
         if mask & (1 << i) != 0 {
-            out.extend(f.to_le_bytes())
+            if relative {
+                crate::varint::put(deltas[i], out);
+            } else {
+                out.extend(f.to_le_bytes())
+            }
         }
     }
     true
@@ -307,7 +331,7 @@ impl<F> RowStream<F> {
             let mut packet = json!({"rev":revision});
             packet["patch"] = Value::Array(patches);
             if !vectors.is_empty() {
-                packet["vectors"] = json!([components.unwrap(), STANDARD.encode(vectors)]);
+                packet["vectors"] = json!([components.unwrap(), STANDARD.encode(vectors), "xor1"]);
             }
             if changed {
                 packet["remove"] = json!(removed);
@@ -352,11 +376,33 @@ mod tests {
         rows[4][1] = json!([0, 2, 0]);
         rows[4][2] = Value::Null;
         let packet = s.encode_components(rows, 1).unwrap();
-        assert_eq!(packet["vectors"], json!([1, "AAUAAMA/AAAAwAECAACAQAECAAAAQA=="]));
         assert_eq!(
-            packet["patch"],
-            json!([[3, -1, [1, 0.1]], [4, 2, null]])
+            packet["vectors"],
+            json!([1, "AAUAAMA/AAAAwAICAACAQAICAAAAQA==", "xor1"])
         );
+        assert_eq!(packet["patch"], json!([[3, -1, [1, 0.1]], [4, 2, null]]));
+    }
+    #[test]
+    fn exact_motion_trace() {
+        let mut wire = Vec::new();
+        let mut previous = json!([120.0, -3.0]);
+        for i in 1..=4096 {
+            let current = json!([120.0f32 + i as f32 / 4096.0, -3.0f32 + i as f32 / 8192.0]);
+            let start = wire.len();
+            assert!(vector_delta(&previous, &current, 0, &mut wire));
+            let mut bytes = &wire[start..];
+            assert_eq!(crate::varint::take(&mut bytes), Some(1));
+            assert_eq!(crate::varint::take(&mut bytes), Some(3));
+            for j in 0..2 {
+                let bits = (previous[j].as_f64().unwrap() as f32).to_bits();
+                let decoded = f32::from_bits(bits ^ crate::varint::take(&mut bytes).unwrap());
+                assert_eq!(decoded as f64, current[j].as_f64().unwrap());
+            }
+            assert!(bytes.is_empty());
+            previous = current;
+        }
+        eprintln!("motion trace {} vs 40960 bytes", wire.len());
+        assert!(wire.len() < 24576);
     }
     #[test]
     fn shared_fields_match_owned_values_and_revoke_immediately() {

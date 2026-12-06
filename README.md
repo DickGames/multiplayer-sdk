@@ -163,9 +163,12 @@ not bytes or admission. Large displacements are sent immediately.
 RowStream::encode_components(rows, column)
 can replace one changed array element with a negative column and [index,value].
 For snapshots with at least eight rows, vector edits with up to eight
-components can share a vectors field [column,base64]. Each record contains an
-unsigned LEB128 gap from the next final slot, a one-byte component mask, and
-little-endian f32 values in ascending bit order. The first gap starts at slot
+components can share a vectors field [column,base64,"xor1"]. Each record contains an
+unsigned LEB128 header (twice the gap from the next final slot plus a mode bit),
+a one-byte component mask and values in ascending bit order. Mode zero sends
+little-endian f32 values. Mode one sends unsigned LEB128 XORs of old and new
+f32 bits when smaller. Each old component must be exactly representable as
+finite f32. Normalize either old zero to positive zero before XOR. The first gap starts at slot
 zero. Only exactly representable changes enter this stream. Other columns of the same
 slot may change in patch in the same revision. Reject duplicate writes to a
 column across streams, including negative component keys. Apply membership first.
