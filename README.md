@@ -184,8 +184,6 @@ delivery::OrderedSlot moves a recipient's write state into one publication job.
 Capture the world view, command acknowledgement and durability receipt together.
 Keep consuming input while Running, coalesce missed ticks and recover the state
 with finish before starting another frame. A failed job ends the session.
-OrderedSlot::staged runs preparation on a CPU executor. Return an owned future
-for the I/O executor to finish the write and return state directly to the session.
 
 Delivery::publish_on finishes one encoded revision on a caller-supplied Tokio
 executor. Move the socket into the future, wait for any required durable receipt,
