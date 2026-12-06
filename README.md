@@ -132,6 +132,26 @@ The XZ index searches neighbouring buckets and filters by horizontal distance. E
 
 Browser startSnapshotSender samples on its own clock, suppresses unchanged idle packets until heartbeat and checks WebSocket backlog before consuming actions. Give discrete events a null idleKey. Use nearbySelection for local presentation budgets without changing network membership.
 
+### Short room reads
+
+For large audiences use `Rooms::capture_selected` with cheap immutable metadata
+such as `Arc<Profile>`. Capture under the room read lock after any spatial query
+returns. Release the lock before calling `Captured::project` with the receiver's
+ordered subscription. Projection handles radius hysteresis, ranking, sampling,
+target visibility and pair windows. Its callback receives both the display pose
+and the current pair of poses from the observation when available. Use the
+current pair for proximity checks.
+
+An observation can outlive a block or replacement. Check the policy generation
+and visit ownership again before sending. If authorization changed after encoding,
+call `Delivery::discard`. After a successful write call `Delivery::commit` to
+release the rollback baseline and reuse empty row storage via `begin_rows`.
+Revalidate live authority when consuming any interaction credential.
+
+`Rooms::subscribed_region_count` reuses the filtered count for a single viewer
+while region membership and block policy remain unchanged. It must use that
+viewer's subscription. This count is independent of the fast pose budget.
+
 ### Dense spatial subscriptions
 
 Use one Subscription::with_fast_limit(n) per receiver to sample the closest n
