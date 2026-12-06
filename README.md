@@ -174,6 +174,13 @@ slot may change in patch in the same revision. Reject duplicate writes to a
 column across streams, including negative component keys. Apply membership first.
 Deploy the matching browser rowStream decoder with the sender.
 
+Delivery::publish_on finishes one encoded revision on a caller-supplied Tokio
+executor. Move the socket into the future, wait for any required durable receipt,
+then validate the current session and policy. Return WriteOutcome::Sent only after
+a successful write or WriteOutcome::Withheld when nothing was written. The SDK
+commits or restores the baseline before returning the socket. On cancellation
+or failure drop the stream and reconnect. Keep the executor alive for all sessions.
+
 Delivery::encode_fields accepts owned JSON and immutable Field::shared values.
 Share unchanged metadata across recipients only after filtering access.
 Rooms::spatial_query freezes horizontal cell positions for Query::run on a

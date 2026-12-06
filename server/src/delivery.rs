@@ -91,7 +91,33 @@ impl Publication<'_> {
     }
 }
 
+/// Outcome of an ordered write. Both variants return ownership of the transport.
+pub enum WriteOutcome<T> {
+    Sent(T),
+    Withheld(T),
+}
+
 impl Delivery {
+    /// Finish the current encoded revision on a separate executor. Move the
+    /// socket into the job, await durability and recheck permissions there.
+    /// Withheld means no bytes were written. On cancellation or None drop
+    /// this Delivery and reconnect: a partial write cannot be rolled back.
+    pub async fn publish_on<T: Send + 'static>(
+        &mut self,
+        executor: &tokio::runtime::Handle,
+        write: impl std::future::Future<Output = Option<WriteOutcome<T>>> + Send + 'static,
+    ) -> Option<WriteOutcome<T>> {
+        // Dropping a JoinHandle detaches a pending writer. JoinSet aborts it.
+        let mut jobs = tokio::task::JoinSet::new();
+        jobs.spawn_on(write, executor);
+        let outcome = jobs.join_next().await?.ok()??;
+        match &outcome {
+            WriteOutcome::Sent(_) => self.commit(),
+            WriteOutcome::Withheld(_) => self.discard(),
+        }
+        Some(outcome)
+    }
+
     pub fn publication<'a>(&'a mut self, pool: &'a Pool, count: usize) -> Publication<'a> {
         let rows = self.begin_rows(count);
         Publication {
@@ -364,6 +390,23 @@ fn committed_storage_reuses_capacity_without_replaying_private_fields() {
 }
 
 #[tokio::test]
+async fn publication_cancellation_drops_waiting_transport() {
+    let mut delivery = Delivery::default();
+    let (socket, closed) = tokio::sync::oneshot::channel::<()>();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let handle = tokio::runtime::Handle::current();
+    tokio::select! {
+        _ = delivery.publish_on(&handle, async move {
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+            Some(WriteOutcome::Sent(socket))
+        }) => panic!("unexpected publication"),
+        _ = ready => {}
+    }
+    assert!(tokio::time::timeout(Duration::from_secs(1), closed).await.unwrap().is_err());
+}
+
+#[tokio::test]
 async fn retained_publications_preserve_rollback_revocation_and_membership() {
     let pool = Pool::new(Default::default(), "unused", 0, Duration::from_secs(1));
     let mut d = Delivery::default();
@@ -372,7 +415,8 @@ async fn retained_publications_preserve_rollback_revocation_and_membership() {
     p.push(row(1, "first".into()));
     p.push(row(2, "private".into()));
     p.encode(1).await.unwrap();
-    d.commit();
+    let handle = tokio::runtime::Handle::current();
+    assert!(matches!(d.publish_on(&handle, async { Some(WriteOutcome::Sent(7)) }).await, Some(WriteOutcome::Sent(7))));
     let ptr = d.local.rows[0].as_ptr();
     let mut p = d.publication(&pool, 2);
     assert!(p.retain_if(1, |r| r[1].value() == "first"));
@@ -381,7 +425,7 @@ async fn retained_publications_preserve_rollback_revocation_and_membership() {
     let packet: Value = serde_json::from_str(&p.encode(1).await.unwrap()).unwrap();
     assert_eq!(packet, serde_json::json!({"rev":2,"patch":[[1,1,null]]}));
     assert_eq!(ptr, d.local.rows[0].as_ptr());
-    d.discard();
+    assert!(matches!(d.publish_on(&handle, async { Some(WriteOutcome::Withheld(8)) }).await, Some(WriteOutcome::Withheld(8))));
     assert_eq!(ptr, d.local.rows[0].as_ptr());
     assert_eq!(d.local.rows[1][1].value(), "private");
     let mut p = d.publication(&pool, 1);
