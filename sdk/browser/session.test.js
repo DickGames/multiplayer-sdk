@@ -92,3 +92,28 @@ test('terminal close can stop the attempt before automatic retry', () => {
   assert.equal(failures,1)
   session.stop()
 })
+
+test('independent sender survives delayed replies, skips idle and preserves pending edges under pressure',async()=>{
+ const {startSnapshotSender,nearbySelection}=await import('./session.js')
+ const sent=[],abort=new AbortController()
+ let reads=0,edge=false
+ const socket={readyState:1,bufferedAmount:20000,send:data=>sent.push(data)}
+ const wait=()=>new Promise(r=>setTimeout(r,24))
+ startSnapshotSender(socket,()=>{reads++;return {data:edge?'edge':'pose',idleKey:edge?null:'idle'}},{period:5,signal:abort.signal})
+ await wait()
+ assert.equal(reads,0)
+ socket.bufferedAmount=0
+ await wait()
+ assert.deepEqual(sent,['pose'])
+ edge=true
+ await wait()
+ abort.abort()
+ const n=sent.length
+ assert.ok(n>2)
+ await wait()
+ assert.equal(sent.length,n)
+ const pick=nearbySelection(2,1)
+ assert.deepEqual([...pick([[3,3],[2,2],[1,1]])],[1,2])
+ assert.deepEqual([...pick([[3,1.5],[2,2],[1,1]])],[1,2])
+ assert.deepEqual([...pick([[3,20],[2,2],[1,1]],[3])],[3,1])
+})

@@ -7,6 +7,7 @@ pub mod runtime;
 pub mod sessions;
 pub mod timing;
 pub mod presence;
+pub mod cells;
 
 pub mod commands;
 pub mod rows;

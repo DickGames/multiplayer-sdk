@@ -40,3 +40,7 @@ export function rowStream(): {
   reset(): void
   read(packet: unknown): readonly (readonly unknown[])[]
 }
+export function startSnapshotSender(socket: WebSocket, sample:()=>{data:string,idleKey?:string|null},
+  options?:{signal?:AbortSignal,period?:number,heartbeat?:number,highWater?:number}):()=>void
+export function nearbySelection(limit:number,margin?:number):
+  (rows:[number,number][],priority?:number[])=>Set<number>

@@ -121,3 +121,11 @@ full replacement before applying further patches. Clear displayed peers on
 disconnect. Never log raw packets containing credentials or private fields.
 
 Presence hosts may negotiate ActionFrame<F,A> in the welcome message. Wrap the existing frame and game-specific intent or receipt only after negotiation. The browser helpers in sdk/browser/action-frame.js preserve the inner row codec. Rooms::update_checked applies a host predicate to signals, invitations and both actors at acceptance. Decline and release remain available. Validate or replace movement with Input::set_pose before calling it. The SDK does not infer terrain or trust client permissions.
+
+### Continuous presence worlds
+
+Configure a public namespace with `Rooms::with_spatial_world(name, Interest { cell_size, near, enter, leave, far_interval })` before admission. Other namespaces keep bounded instances. Use authenticated `join_unique` and one `cells::Subscription` per socket with `Rooms::subscribed`. A visit keeps its ID when moving between cells. IDs in spatial mode are unique for the process lifetime and exact in float32. Rotate the world epoch before exhausting 16,777,215 admissions. Never persist a visit ID as an account identity.
+
+The XZ index searches neighbouring buckets and filters by horizontal distance. Enter and leave radii give hysteresis. Visibility and current actions are checked on every snapshot. Only distant poses are held between samples. Assign a separate host label with set_region after movement to obtain a block-filtered region_count independent of the camera. Dense regions still require a presentation budget and traffic measurements. There is one authority per world in this implementation.
+
+Browser startSnapshotSender samples on its own clock, suppresses unchanged idle packets until heartbeat and checks WebSocket backlog before consuming actions. Give discrete events a null idleKey. Use nearbySelection for local presentation budgets without changing network membership.

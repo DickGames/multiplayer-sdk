@@ -1,5 +1,6 @@
-//! Bounded instances with transient, allowlisted actions. The host authenticates
+//! Spatial worlds or bounded instances with transient, allowlisted actions. The host authenticates
 //! connections, supplies display metadata and chooses the room and action set.
+use crate::cells::{Grid, Interest, Subscription, distance};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -64,6 +65,7 @@ struct Peer<T> {
     seq: u64,
     event: Option<Event>,
     last: Option<Instant>,
+    incoming: Option<u32>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Visit {
@@ -78,6 +80,7 @@ pub struct Rooms<T> {
     ttl: Duration,
     codes: HashSet<String>,
     rooms: HashMap<String, HashMap<usize, HashMap<u32, Peer<T>>>>,
+    grids: HashMap<String, Grid>,
     next: u32,
     pairs: Option<PairRules>,
 }
@@ -91,9 +94,17 @@ impl<T> Rooms<T> {
             ttl,
             codes: codes.iter().map(|s| s.to_string()).collect(),
             rooms: HashMap::new(),
+            grids: HashMap::new(),
             next: 0,
             pairs: None,
         }
+    }
+    /// Opt one authenticated namespace into one continuous space. All other
+    /// rooms retain bounded instances. Configure before admitting visitors.
+    pub fn with_spatial_world(mut self, room: &str, policy: Interest) -> Self {
+        assert!(!room.is_empty() && !self.rooms.contains_key(room));
+        self.grids.insert(room.into(), Grid::new(policy));
+        self
     }
     /// Enable consent-based actions. The host supplies a symmetric proximity predicate.
     /// Pair codes and the reply namespace must be disjoint from ordinary signals.
@@ -165,46 +176,71 @@ impl<T> Rooms<T> {
         let mut preferred = None;
         let mut available = None;
         let instances = self.rooms.entry(room.into()).or_default();
-        for (&index, peers) in instances.iter() {
-            let mut groups = HashMap::new();
-            let mut count = 0;
-            let mut matching = false;
-            for peer in peers.values() {
-                if subject.is_some() && peer.subject.as_deref() == subject {
-                    continue;
-                }
-                count += 1;
-                if let Some(key) = peer.rendezvous.as_deref() {
-                    *groups.entry(key).or_insert(0usize) += 1;
-                    if Some(key) == rendezvous {
-                        if peer.subject.as_ref().is_some_and(|s| blocked.contains(s))
-                            || subject.is_some_and(|s| peer.blocked.contains(s))
+        // Float-backed clients represent every ID in this range exactly.
+        // Do not recycle a stale action target in a live world epoch.
+        if !self.grids.is_empty() && self.next >= 16_777_215 {
+            return None;
+        }
+        let instance = if self.grids.contains_key(room) {
+            if let Some(key) = rendezvous {
+                for p in instances.values().flat_map(|peers| peers.values()) {
+                    if p.subject.as_deref() == subject && subject.is_some() {
+                        continue;
+                    }
+                    if p.rendezvous.as_deref() == Some(key) {
+                        if preferred.is_some()
+                            || p.subject.as_ref().is_some_and(|s| blocked.contains(s))
+                            || subject.is_some_and(|s| p.blocked.contains(s))
                         {
                             return None;
                         }
-                        matching = true;
+                        preferred = Some(0);
                     }
                 }
             }
-            let reserved = groups.values().filter(|n| **n == 1).count();
-            if matching {
-                if count >= self.capacity || groups[rendezvous?] >= 2 {
-                    return None;
+            0
+        } else {
+            for (&index, peers) in instances.iter() {
+                let mut groups = HashMap::new();
+                let mut count = 0;
+                let mut matching = false;
+                for peer in peers.values() {
+                    if subject.is_some() && peer.subject.as_deref() == subject {
+                        continue;
+                    }
+                    count += 1;
+                    if let Some(key) = peer.rendezvous.as_deref() {
+                        *groups.entry(key).or_insert(0usize) += 1;
+                        if Some(key) == rendezvous {
+                            if peer.subject.as_ref().is_some_and(|s| blocked.contains(s))
+                                || subject.is_some_and(|s| peer.blocked.contains(s))
+                            {
+                                return None;
+                            }
+                            matching = true;
+                        }
+                    }
                 }
-                preferred = Some(index);
+                let reserved = groups.values().filter(|n| **n == 1).count();
+                if matching {
+                    if count >= self.capacity || groups[rendezvous?] >= 2 {
+                        return None;
+                    }
+                    preferred = Some(index);
+                }
+                if count + reserved + 1 + usize::from(rendezvous.is_some()) <= self.capacity {
+                    available = Some(available.map_or(index, |i: usize| i.min(index)));
+                }
             }
-            if count + reserved + 1 + usize::from(rendezvous.is_some()) <= self.capacity {
-                available = Some(available.map_or(index, |i: usize| i.min(index)));
+            if rendezvous.is_some() && self.capacity < 2 {
+                return None;
             }
-        }
-        if rendezvous.is_some() && self.capacity < 2 {
-            return None;
-        }
-        let instance = preferred.or(available).unwrap_or_else(|| {
-            (0..=instances.len())
-                .find(|k| !instances.contains_key(k))
-                .unwrap()
-        });
+            preferred.or(available).unwrap_or_else(|| {
+                (0..=instances.len())
+                    .find(|k| !instances.contains_key(k))
+                    .unwrap()
+            })
+        };
         if let Some(v) = &old {
             self.leave(v)
         }
@@ -228,6 +264,7 @@ impl<T> Rooms<T> {
                 seq: 0,
                 event: None,
                 last: None,
+                incoming: None,
             },
         );
         let visit = Visit {
@@ -241,6 +278,9 @@ impl<T> Rooms<T> {
         Some((visit, old))
     }
     pub fn leave(&mut self, v: &Visit) {
+        if let Some(grid) = self.grids.get_mut(&v.room) {
+            grid.remove(v.id);
+        }
         if let Some(instances) = self.rooms.get_mut(&v.room) {
             if let Some(peers) = instances.get_mut(&v.instance) {
                 if let Some(s) = peers.remove(&v.id).and_then(|p| p.subject) {
@@ -275,6 +315,24 @@ impl<T> Rooms<T> {
                 .get_mut(&visit.id)?
                 .meta,
         )
+    }
+    /// Host-defined region labels are independent from subscription cells.
+    pub fn set_region(&mut self, v: &Visit, label: &str) {
+        if let Some(grid) = self.grids.get_mut(&v.room) {
+            grid.label(v.id, label)
+        }
+    }
+    pub fn region_count(&self, v: &Visit) -> Option<(&str, usize)> {
+        let peers = self.rooms.get(&v.room)?.get(&v.instance)?;
+        let viewer = peers.get(&v.id)?;
+        let (label, members) = self.grids.get(&v.room)?.region(v.id)?;
+        Some((
+            label,
+            members
+                .iter()
+                .filter(|id| peers.get(id).is_some_and(|p| Self::visible(viewer, p)))
+                .count(),
+        ))
     }
     pub fn by_subject(&self, subject: &str) -> Option<&Visit> {
         self.subjects.get(subject)
@@ -357,24 +415,31 @@ impl<T> Rooms<T> {
             return false;
         };
         peer.pose = Some(pose);
+        if let Some(grid) = self.grids.get_mut(&v.room) {
+            grid.update(v.id, pose);
+        }
         // Moving out of range cancels an invitation or hold permanently, even if both
         // visitors return before the original deadline.
         if let Some(rules) = &self.pairs {
-            let invalid = peers.iter().find_map(|(&id, p)| {
-                let e = p.event.as_ref()?;
-                if !e.live(now)
-                    || !matches!(e.kind, Kind::Invite | Kind::Hold)
-                    || (id != v.id && e.signal.2 != v.id)
-                {
-                    return None;
-                }
-                let other = if id == v.id { e.signal.2 } else { id };
-                (!peers
-                    .get(&other)
-                    .and_then(|p| p.pose)
-                    .is_some_and(|q| (rules.near)(pose, q)))
-                .then_some(id)
-            });
+            let invalid = [Some(v.id), peers[&v.id].incoming]
+                .into_iter()
+                .flatten()
+                .find_map(|id| {
+                    let p = peers.get(&id)?;
+                    let e = p.event.as_ref()?;
+                    if !e.live(now)
+                        || !matches!(e.kind, Kind::Invite | Kind::Hold)
+                        || (id != v.id && e.signal.2 != v.id)
+                    {
+                        return None;
+                    }
+                    let other = if id == v.id { e.signal.2 } else { id };
+                    (!peers
+                        .get(&other)
+                        .and_then(|p| p.pose)
+                        .is_some_and(|q| (rules.near)(pose, q)))
+                    .then_some(id)
+                });
             if let Some(id) = invalid {
                 peers.get_mut(&id).unwrap().event = None;
             }
@@ -386,6 +451,16 @@ impl<T> Rooms<T> {
                 .is_some_and(|p| Self::visible(&peers[&v.id], p))
         {
             return true;
+        }
+        if let Some(grid) = self.grids.get(&v.room) {
+            if a.target != 0
+                && a.code != "release"
+                && !peers[&a.target]
+                    .pose
+                    .is_some_and(|p| distance(pose, p) <= grid.policy.leave)
+            {
+                return true;
+            }
         }
         if !matches!(a.code.as_str(), "release" | "accept" | "decline")
             && !allow(&a.code, pose, peers.get(&a.target).and_then(|p| p.pose))
@@ -433,7 +508,7 @@ impl<T> Rooms<T> {
                 }
                 let lifetime = rules.lifetimes[&e.signal.1];
                 let code = format!("pair:{}", e.signal.1);
-                let to = peers.keys().copied().collect();
+                let to = audience(self.grids.get(&v.room), peers, pose);
                 peers.get_mut(&v.id).unwrap().event = None;
                 let sender = peers.get_mut(&a.target).unwrap();
                 sender.seq += 1;
@@ -483,12 +558,15 @@ impl<T> Rooms<T> {
             return true;
         }
         let to = if a.target == 0 {
-            peers.keys().copied().collect()
+            audience(self.grids.get(&v.room), peers, pose)
         } else if a.target != v.id && peers.contains_key(&a.target) {
             HashSet::from([v.id, a.target])
         } else {
             return true;
         };
+        if kind == Kind::Invite {
+            peers.get_mut(&a.target).unwrap().incoming = Some(v.id);
+        }
         let peer = peers.get_mut(&v.id).unwrap();
         peer.seq += 1;
         peer.last = Some(now);
@@ -505,31 +583,85 @@ impl<T> Rooms<T> {
         v: &Visit,
         now: Instant,
     ) -> Vec<(u32, &'a T, Pose, Option<&'a Signal>)> {
+        self.subscribed(v, now, &mut Subscription::default())
+    }
+    /// Filter before returning metadata, never replay cached authorization.
+    pub fn subscribed<'a>(
+        &'a self,
+        v: &Visit,
+        now: Instant,
+        sub: &mut Subscription,
+    ) -> Vec<(u32, &'a T, Pose, Option<&'a Signal>)> {
         let Some(peers) = self.rooms.get(&v.room).and_then(|r| r.get(&v.instance)) else {
             return vec![];
         };
-        if !peers.contains_key(&v.id) {
+        let Some(viewer) = peers.get(&v.id) else {
             return vec![];
-        }
-        peers
-            .iter()
-            .filter_map(|(&id, p)| {
-                let viewer = &peers[&v.id];
-                if !Self::visible(viewer, p) {
-                    return None;
-                }
+        };
+        sub.bind(v.id);
+        let grid = self.grids.get(&v.room);
+        let mut ids = if let Some(g) = grid {
+            let Some(origin) = viewer.pose else {
+                return vec![];
+            };
+            g.candidates(origin)
+                .into_iter()
+                .filter(|id| {
+                    let p = &peers[id];
+                    let radius = if sub.contains(*id) {
+                        g.policy.leave
+                    } else {
+                        g.policy.enter
+                    };
+                    Self::visible(viewer, p)
+                        && p.pose.is_some_and(|q| distance(origin, q) <= radius)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            peers
+                .iter()
+                .filter(|(_, p)| Self::visible(viewer, p))
+                .map(|(&id, _)| id)
+                .collect()
+        };
+        ids.sort_unstable();
+        let visible: HashSet<_> = ids.iter().copied().collect();
+        sub.retain(&visible);
+        ids.into_iter()
+            .filter_map(|id| {
+                let p = &peers[&id];
                 let event = p
                     .event
                     .as_ref()
                     .filter(|e| e.live(now) && (e.kind == Kind::Hold || e.to.contains(&v.id)))
                     .filter(|e| {
                         e.signal.2 == 0
-                            || peers
-                                .get(&e.signal.2)
-                                .is_some_and(|p| Self::visible(viewer, p))
+                            || visible.contains(&e.signal.2)
+                                && peers
+                                    .get(&e.signal.2)
+                                    .is_some_and(|p| Self::visible(viewer, p))
                     })
                     .map(|e| &e.signal);
-                Some((id, &p.meta, p.pose?, event))
+                let mut pose = p.pose?;
+                if let Some(g) = grid {
+                    let fast = distance(viewer.pose?, pose) <= g.policy.near
+                        || event.is_some_and(|s| s.2 == v.id)
+                        || viewer
+                            .event
+                            .as_ref()
+                            .is_some_and(|e| e.live(now) && e.signal.2 == id);
+                    pose = sub.sample(
+                        id,
+                        pose,
+                        now,
+                        if fast {
+                            Duration::ZERO
+                        } else {
+                            g.policy.far_interval
+                        },
+                    );
+                }
+                Some((id, &p.meta, pose, event))
             })
             .collect()
     }
@@ -801,5 +933,136 @@ impl Input {
             Self::Move(p) => p,
             Self::Act(a) => &a.pose,
         }
+    }
+}
+
+fn audience<T>(grid: Option<&Grid>, peers: &HashMap<u32, Peer<T>>, pose: Pose) -> HashSet<u32> {
+    if let Some(g) = grid {
+        g.candidates(pose)
+            .into_iter()
+            .filter(|id| {
+                peers[id]
+                    .pose
+                    .is_some_and(|p| distance(pose, p) <= g.policy.leave)
+            })
+            .collect()
+    } else {
+        peers.keys().copied().collect()
+    }
+}
+
+#[cfg(test)]
+mod spatial_tests {
+    use super::*;
+    fn world() -> Rooms<()> {
+        Rooms::new(2, Duration::ZERO, Duration::from_secs(3), &["wave"])
+            .with_spatial_world(
+                "public",
+                Interest {
+                    cell_size: 8.,
+                    near: 4.,
+                    enter: 16.,
+                    leave: 20.,
+                    far_interval: Duration::from_millis(500),
+                },
+            )
+            .with_pairs(
+                &["hold"],
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                |a, b| distance(a, b) < 3.,
+            )
+            .with_pair_lifetime("hold", None)
+    }
+    fn join(r: &mut Rooms<()>, subject: &str) -> Visit {
+        r.join_unique("public", subject, None, HashSet::new(), ())
+            .unwrap()
+            .0
+    }
+    #[test]
+    fn one_space_dense_and_distributed_with_private_region_counts() {
+        let mut r = world();
+        let t = Instant::now();
+        let all: Vec<_> = (0..300)
+            .map(|i| {
+                let v = join(&mut r, &i.to_string());
+                assert!(r.update(&v, Input::Move([0.; 4]), t));
+                r.set_region(&v, "square");
+                v
+            })
+            .collect();
+        assert_eq!(r.snapshot(&all[299], t).len(), 300);
+        for (i, v) in all.iter().enumerate() {
+            r.update(v, Input::Move([30. * i as f32, 0., 0., 0.]), t);
+        }
+        assert_eq!(r.snapshot(&all[0], t).len(), 1);
+        assert_eq!(r.region_count(&all[0]), Some(("square", 300)));
+        r.set_block("299", "0", true);
+        assert_eq!(r.region_count(&all[0]), Some(("square", 299)));
+        r.set_region(&all[1], "east");
+        r.leave(&all[2]);
+        assert_eq!(r.region_count(&all[0]), Some(("square", 297)));
+        let new = join(&mut r, "0");
+        assert_ne!(new.id, all[0].id);
+        assert!(!r.update(&all[0], Input::Move([0.; 4]), t));
+        assert_eq!(r.region_count(&new), None);
+        for v in &all {
+            r.leave(v)
+        }
+        r.leave(&new);
+        assert!(r.rooms.is_empty());
+    }
+    #[test]
+    fn seam_hysteresis_far_cadence_immediate_privacy_and_teleport() {
+        let mut r = world();
+        let t = Instant::now();
+        let mut sub = Subscription::default();
+        let a = join(&mut r, "a");
+        let b = join(&mut r, "b");
+        r.update(&a, Input::Move([-0.1, 0., 0., 0.]), t);
+        let mut see = |r: &mut Rooms<()>, x, ms| {
+            let now = t + Duration::from_millis(ms);
+            r.update(&b, Input::Move([x, 0., 0., 0.]), now);
+            r.subscribed(&a, now, &mut sub)
+                .iter()
+                .find(|p| p.0 == b.id)
+                .map(|p| p.2[0])
+        };
+        assert_eq!(see(&mut r, 17., 0), None);
+        assert_eq!(see(&mut r, 15., 10), Some(15.));
+        assert_eq!(see(&mut r, 17., 20), Some(15.));
+        assert_eq!(see(&mut r, 17., 510), Some(17.));
+        r.set_block("a", "b", true);
+        assert_eq!(see(&mut r, 17., 520), None);
+        r.set_block("a", "b", false);
+        assert_eq!(see(&mut r, 17., 530), None);
+        assert_eq!(see(&mut r, 0.1, 540), Some(0.1));
+        assert_eq!(see(&mut r, 0.2, 550), Some(0.2));
+        assert_eq!(see(&mut r, -200., 560), None);
+    }
+    #[test]
+    fn pair_crosses_zero_and_breaks_permanently_on_departure() {
+        let mut r = world();
+        let t = Instant::now();
+        let a = join(&mut r, "a");
+        let b = join(&mut r, "b");
+        let act = |code: &str, target, invite| {
+            Input::Act(Action {
+                pose: [0.; 4],
+                code: code.into(),
+                target,
+                invite,
+            })
+        };
+        r.update(&b, Input::Move([0.; 4]), t);
+        r.update(&a, act("hold", b.id, None), t);
+        r.update(&b, act("accept", a.id, Some(1)), t);
+        for x in [-0.2, 0.1, 1.] {
+            r.update(&b, Input::Move([x, 0., 0., 0.]), t);
+            assert_eq!(r.snapshot(&b, t)[0].3.unwrap().1, "pair:hold");
+        }
+        r.update(&b, Input::Move([200., 0., 0., 0.]), t);
+        r.update(&b, Input::Move([0.; 4]), t);
+        assert!(r.snapshot(&b, t)[0].3.is_none());
     }
 }
