@@ -168,9 +168,15 @@ export function rowStream() {
         const row=next[slot]=rows[slot].slice()
         let column=0
         for(let i=1;i<patch.length;i+=2){
-          if(!uint(patch[i])||patch[i]<=column||patch[i]>=row.length)invalid()
-          column=patch[i]
-          row[column]=patch[i+1]
+          const key=patch[i], index=Math.abs(key)
+          if(!Number.isInteger(key)||!uint(index)||index<=column||index>=row.length)invalid()
+          column=index
+          if(key<0){
+            const change=patch[i+1],base=row[column]
+            if(!Array.isArray(base)||!Array.isArray(change)||change.length!==2||!uint(change[0])||change[0]>=base.length)invalid()
+            row[column]=base.slice()
+            row[column][change[0]]=change[1]
+          }else row[column]=patch[i+1]
         }
       }
       rows=next

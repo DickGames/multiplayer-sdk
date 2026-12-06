@@ -112,12 +112,27 @@ pub(crate) fn distance(a: Pose, b: Pose) -> f32 {
 #[derive(Default)]
 pub struct Subscription {
     owner: Option<u32>,
+    fast_limit: Option<usize>,
+    epoch: Option<Instant>,
     poses: HashMap<u32, (Pose, Instant)>,
 }
 impl Subscription {
+    /// Limit full-rate nearby poses per viewer. Self and interaction partners
+    /// bypass the limit. Membership and social events are never throttled.
+    pub fn with_fast_limit(limit: usize) -> Self {
+        Self {
+            fast_limit: Some(limit),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn fast_limit(&self) -> Option<usize> {
+        self.fast_limit
+    }
+
     pub(crate) fn bind(&mut self, id: u32) {
         if self.owner != Some(id) {
             self.poses.clear();
+            self.epoch = None;
             self.owner = Some(id);
         }
     }
@@ -128,10 +143,66 @@ impl Subscription {
         self.poses.retain(|id, _| ids.contains(id))
     }
     pub(crate) fn sample(&mut self, id: u32, p: Pose, now: Instant, interval: Duration) -> Pose {
+        let epoch = *self.epoch.get_or_insert(now);
         let entry = self.poses.entry(id).or_insert((p, now));
-        if now.saturating_duration_since(entry.1) >= interval || now < entry.1 {
+        // Spread slow samples across the interval, including after a mass join.
+        // All clients still receive the first pose and discontinuities immediately.
+        let period = interval.as_nanos();
+        let phase = u128::from(
+            id.wrapping_add(self.owner.unwrap_or_default())
+                .wrapping_mul(2654435769),
+        ) * period
+            / (1u128 << 32);
+        let due = || {
+            (now.saturating_duration_since(epoch).as_nanos() + phase) / period
+                != (entry.1.saturating_duration_since(epoch).as_nanos() + phase) / period
+        };
+        if period == 0
+            || now < entry.1
+            || distance(entry.0, p) > 4.
+            || (entry.0[1] - p[1]).abs() > 3.
+            || (if self.fast_limit.is_some() {
+                due()
+            } else {
+                now.saturating_duration_since(entry.1) >= interval
+            })
+        {
             *entry = (p, now);
         }
         entry.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn staggered_updates_keep_every_member_and_snap_teleports() {
+        let mut s = Subscription::with_fast_limit(0);
+        s.bind(9);
+        let t = Instant::now();
+        let period = Duration::from_millis(500);
+        for id in 1..=100 {
+            s.sample(id, [0.; 4], t, period);
+        }
+        for tick in 1..=5 {
+            let mut fresh = 0;
+            for id in 1..=100 {
+                let p = s.sample(
+                    id,
+                    [0., 0., 0., tick as f32],
+                    t + Duration::from_millis(tick * 100),
+                    period,
+                );
+                if p[3] == tick as f32 {
+                    fresh += 1;
+                }
+                if tick == 5 {
+                    assert!(p[3] > 0.);
+                }
+            }
+            assert!((17..=23).contains(&fresh));
+        }
+        assert_eq!(s.sample(1, [20.; 4], t + period, period), [20.; 4]);
     }
 }

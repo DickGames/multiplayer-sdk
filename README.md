@@ -129,3 +129,15 @@ Configure a public namespace with `Rooms::with_spatial_world(name, Interest { ce
 The XZ index searches neighbouring buckets and filters by horizontal distance. Enter and leave radii give hysteresis. Visibility and current actions are checked on every snapshot. Only distant poses are held between samples. Assign a separate host label with set_region after movement to obtain a block-filtered region_count independent of the camera. Dense regions still require a presentation budget and traffic measurements. There is one authority per world in this implementation.
 
 Browser startSnapshotSender samples on its own clock, suppresses unchanged idle packets until heartbeat and checks WebSocket backlog before consuming actions. Give discrete events a null idleKey. Use nearbySelection for local presentation budgets without changing network membership.
+
+### Dense spatial subscriptions
+
+Use one Subscription::with_fast_limit(n) per receiver to sample the closest n
+nearby peers at full rate. Self and direct interactions bypass the budget.
+Other poses are staggered over far_interval. Membership, privacy and signals
+are evaluated on every snapshot. This bounds routine full-rate pose count,
+not bytes or admission. Large displacements are sent immediately.
+
+After negotiating component support, RowStream::encode_components(rows, column)
+can replace one changed array element with a negative column and [index,value].
+Browser rowStream accepts both formats. Keep encode for older receivers.

@@ -627,6 +627,27 @@ impl<T> Rooms<T> {
         ids.sort_unstable();
         let visible: HashSet<_> = ids.iter().copied().collect();
         sub.retain(&visible);
+        let nearest = grid.and_then(|g| {
+            let limit = sub.fast_limit()?;
+            if ids.len() <= limit.saturating_add(1) {
+                return None;
+            }
+            let origin = viewer.pose?;
+            let mut ranked = ids
+                .iter()
+                .copied()
+                .filter(|id| *id != v.id)
+                .filter_map(|id| {
+                    let d = distance(origin, peers[&id].pose?);
+                    (d <= g.policy.near).then_some((d, id))
+                })
+                .collect::<Vec<_>>();
+            if ranked.len() <= limit {
+                return None;
+            }
+            ranked.select_nth_unstable_by(limit, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            Some(ranked[..limit].iter().map(|p| p.1).collect::<HashSet<_>>())
+        });
         ids.into_iter()
             .filter_map(|id| {
                 let p = &peers[&id];
@@ -644,7 +665,9 @@ impl<T> Rooms<T> {
                     .map(|e| &e.signal);
                 let mut pose = p.pose?;
                 if let Some(g) = grid {
-                    let fast = distance(viewer.pose?, pose) <= g.policy.near
+                    let fast = id == v.id
+                        || (distance(viewer.pose?, pose) <= g.policy.near
+                            && nearest.as_ref().is_none_or(|set| set.contains(&id)))
                         || event.is_some_and(|s| s.2 == v.id)
                         || viewer
                             .event
@@ -1011,6 +1034,31 @@ mod spatial_tests {
         }
         r.leave(&new);
         assert!(r.rooms.is_empty());
+    }
+    #[test]
+    fn nearest_budget_keeps_self_and_all_members() {
+        let mut r = world();
+        let t = Instant::now();
+        let visits = [join(&mut r, "a"), join(&mut r, "b"), join(&mut r, "c")];
+        let mut sub = Subscription::with_fast_limit(1);
+        for (i, v) in visits.iter().enumerate() {
+            r.update(v, Input::Move([[0., 2., 1.][i], 0., 0., 0.]), t);
+        }
+        assert_eq!(r.subscribed(&visits[0], t, &mut sub).len(), 3);
+        for (i, v) in visits.iter().enumerate() {
+            r.update(v, Input::Move([[0., 2., 1.][i], 0., 0., 1.]), t);
+        }
+        let poses = r
+            .subscribed(&visits[0], t, &mut sub)
+            .into_iter()
+            .map(|r| r.2[3])
+            .collect::<Vec<_>>();
+        assert_eq!(poses, vec![1., 0., 1.]);
+        assert!(
+            r.subscribed(&visits[0], t + Duration::from_millis(500), &mut sub)
+                .iter()
+                .all(|r| r.2[3] == 1.)
+        );
     }
     #[test]
     fn seam_hysteresis_far_cadence_immediate_privacy_and_teleport() {

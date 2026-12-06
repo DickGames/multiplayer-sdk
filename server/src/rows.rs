@@ -11,6 +11,22 @@ impl RowStream {
     /// Column zero is a unique unsigned 32-bit ID. Any roster, order or
     /// width change sends a complete replacement. Null is an ordinary value.
     pub fn encode(&mut self, rows: Vec<Vec<Value>>) -> Result<Value, &'static str> {
+        self.encode_inner(rows, None)
+    }
+    /// Negotiate with the decoder first. A negative column replaces one
+    /// component of an existing array using [index, absolute value].
+    pub fn encode_components(
+        &mut self,
+        rows: Vec<Vec<Value>>,
+        column: usize,
+    ) -> Result<Value, &'static str> {
+        self.encode_inner(rows, Some(column))
+    }
+    fn encode_inner(
+        &mut self,
+        rows: Vec<Vec<Value>>,
+        components: Option<usize>,
+    ) -> Result<Value, &'static str> {
         let mut ids = std::collections::HashSet::with_capacity(rows.len());
         for row in &rows {
             let id = row
@@ -43,6 +59,21 @@ impl RowStream {
                     if patch.is_empty() {
                         patch.push(Value::from(index))
                     }
+                    if components == Some(column) {
+                        if let (Some(x), Some(y)) = (a.as_array(), b.as_array()) {
+                            if x.len() == y.len() && x.len() > 2 {
+                                let mut changes =
+                                    x.iter().zip(y).enumerate().filter(|(_, (a, b))| a != b);
+                                if let Some((i, (_, value))) = changes.next() {
+                                    if changes.next().is_none() {
+                                        patch.push(Value::from(-(column as i64)));
+                                        patch.push(json!([i, value]));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     patch.push(Value::from(column));
                     patch.push(b.clone());
                 }
@@ -63,6 +94,24 @@ impl RowStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn single_component_and_full_fallback() {
+        let mut s = RowStream::default();
+        let rows = |x, y| vec![vec![json!(1), json!([x, y, 0, 0])]];
+        s.encode_components(rows(0, 0), 1).unwrap();
+        assert_eq!(
+            s.encode_components(rows(0, 4), 1).unwrap()["patch"],
+            json!([[0, -1, [1, 4]]])
+        );
+        assert_eq!(
+            s.encode_components(rows(1, 5), 1).unwrap()["patch"],
+            json!([[0, 1, [1, 5, 0, 0]]])
+        );
+        assert_eq!(
+            s.encode(rows(1, 6)).unwrap()["patch"],
+            json!([[0, 1, [1, 6, 0, 0]]])
+        );
+    }
     #[test]
     fn replacements_and_revocation() {
         let mut stream = RowStream::default();

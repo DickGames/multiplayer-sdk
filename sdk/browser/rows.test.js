@@ -22,3 +22,13 @@ test('reject ambiguous rows, identity mutations and invalid indices atomically',
   assert.deepEqual(rows,[[7,null]])
  }
 })
+test('component changes preserve baselines and cannot resize arrays or bypass column ordering',()=>{
+ const s=rowStream(),rows=[[5,[1,2,3,4],true]]
+ s.read({rev:1,rows})
+ assert.deepEqual(s.read({rev:2,patch:[[0,-1,[3,9],2,false]]}),[[5,[1,2,3,9],false]])
+ assert.equal(rows[0][1][3],4)
+ for(const patch of [[0,-1,[4,0]],[0,-2,[0,1]],[0,-1,[1,2],1,null],[0,-1,[1]]]){
+   s.read({rev:1,rows})
+   assert.throws(()=>s.read({rev:2,patch:[patch]}))
+ }
+})
