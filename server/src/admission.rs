@@ -16,7 +16,16 @@ impl Admissions {
     /// Use a dedicated durable directory. Keep this handle for the lifetime
     /// of the coordinator. A second live owner of the same directory fails.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let dir = path.as_ref().to_owned();
+        Self::acquire(path.as_ref(), false)
+    }
+    /// Wait for the local owner to release its kernel lock, including on crash.
+    /// Call before binding listeners, on a blocking thread. All contenders must
+    /// share the same local directory and never replace its lock file.
+    pub fn wait_for_owner(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::acquire(path.as_ref(), true)
+    }
+    fn acquire(path: &Path, wait: bool) -> io::Result<Self> {
+        let dir = path.to_owned();
         fs::create_dir_all(&dir)?;
         let directory = File::open(&dir)?;
         let owner = OpenOptions::new()
@@ -25,7 +34,11 @@ impl Admissions {
             .create(true)
             .truncate(false)
             .open(dir.join("owner.lock"))?;
-        owner.try_lock().map_err(io::Error::from)?;
+        if wait {
+            owner.lock()?;
+        } else {
+            owner.try_lock().map_err(io::Error::from)?;
+        }
         directory.sync_all()?;
         Ok(Self {
             dir,
@@ -91,9 +104,12 @@ mod tests {
         assert!(Admissions::open(&dir).is_err());
         assert!(a.consume(1, 110, 100).unwrap());
         assert!(!a.consume(1, 120, 101).unwrap());
+        let path = dir.clone();
+        let successor = std::thread::spawn(move || Admissions::wait_for_owner(path));
         drop(a);
         fs::write(dir.join(format!("{:032x}.used", 2)), [0]).unwrap();
-        let mut b = Admissions::open(&dir).unwrap();
+        let mut b = successor.join().unwrap().unwrap();
+        assert!(Admissions::open(&dir).is_err());
         assert!(!b.consume(1, 110, 103).unwrap());
         assert!(!b.consume(2, 150, 140).unwrap());
         assert!(!b.consume(3, 130, 140).unwrap());
