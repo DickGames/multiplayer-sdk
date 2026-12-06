@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 
 #[derive(Default)]
 pub struct RowStream {
-    revision: u32,
-    rows: Vec<Vec<Value>>,
+    pub(crate) revision: u32,
+    pub(crate) rows: Vec<Vec<Value>>,
 }
 impl RowStream {
     /// Column zero is a unique unsigned 32-bit ID. Membership edits precede field patches.

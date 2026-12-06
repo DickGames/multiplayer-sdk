@@ -30,9 +30,8 @@ impl Delivery {
     pub fn discard(&mut self) {
         if self.remote {
             self.discard = true
-        } else {
-            self.local = std::mem::take(&mut self.previous)
         }
+        self.local = std::mem::take(&mut self.previous);
     }
     pub fn delegated(&self) -> bool {
         self.remote
@@ -54,20 +53,29 @@ impl Delivery {
             let (request, ends) = request(
                 self.id,
                 self.serial,
+                self.local.revision,
                 std::mem::take(&mut self.discard),
                 column,
                 &rows,
             )?;
             if let Ok(bytes) = pool.exchange_timed(lane, &request, &ends).await {
                 if let Ok(packet) = String::from_utf8(bytes) {
-                    self.local = RowStream::default();
-                    self.previous = RowStream::default();
                     self.remote = true;
+                    // Empty reply installs a checkpoint after a cache miss.
+                    // Bridge this frame locally against the actual socket baseline.
+                    if packet.is_empty() {
+                        let (packet, old) = self.local.encode_inner(rows, Some(column))?;
+                        self.previous = old;
+                        return Ok(packet.to_string());
+                    }
+                    let revision = self.local.revision.wrapping_add(1);
+                    self.previous =
+                        std::mem::replace(&mut self.local, RowStream { revision, rows });
                     return Ok(packet);
                 }
             }
             // A lost reply may already have advanced the child baseline.
-            // A fresh ID forces a complete snapshot when delegation resumes.
+            // A fresh ID installs a new checkpoint when delegation resumes.
             self.id = 0;
             self.serial = 0;
             self.retry = Some(Instant::now() + Duration::from_secs(1));
@@ -86,7 +94,7 @@ struct Cache {
 }
 impl Cache {
     fn reply(&mut self, bytes: &[u8], limit: usize) -> io::Result<Vec<u8>> {
-        let (id, n, discard, column, rows): (u64, u64, bool, usize, Rows) =
+        let (id, n, base, discard, column, rows): (u64, u64, u32, bool, usize, Rows) =
             serde_json::from_slice(bytes)?;
         let mut stream = RowStream::default();
         let mut retained = 0;
@@ -100,9 +108,19 @@ impl Cache {
                 }
             }
         }
-        let (packet, previous) = stream
-            .encode_inner(rows, Some(column))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let (packet, previous) = if stream.revision != base {
+            retained = 0;
+            stream = RowStream {
+                revision: base.wrapping_add(1),
+                rows,
+            };
+            (Vec::new(), RowStream::default())
+        } else {
+            let (packet, previous) = stream
+                .encode_inner(rows, Some(column))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            (serde_json::to_vec(&packet)?, previous)
+        };
         self.bytes += bytes.len() + retained;
         self.streams
             .insert(id, (n, stream, bytes.len(), previous, retained));
@@ -119,7 +137,7 @@ impl Cache {
                 self.bytes -= entry.2 + entry.4;
             }
         }
-        Ok(serde_json::to_vec(&packet)?)
+        Ok(packet)
     }
 }
 // Only explicitly selected fields travel. References match complete serialized
@@ -127,11 +145,12 @@ impl Cache {
 fn request(
     id: u64,
     n: u64,
+    base: u32,
     discard: bool,
     column: usize,
     rows: &Rows,
 ) -> Result<(Vec<u8>, Vec<usize>), &'static str> {
-    let mut bytes = format!("[{id},{n},{discard},{column},[").into_bytes();
+    let mut bytes = format!("[{id},{n},{base},{discard},{column},[").into_bytes();
     let mut ends = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         if i > 0 {
@@ -170,7 +189,15 @@ mod tests {
             (3, true, "also withheld"),
             (4, true, "visible"),
         ] {
-            let b = serde_json::to_vec(&(7, n, discard, 1, vec![(1, value)])).unwrap();
+            let b = serde_json::to_vec(&(
+                7,
+                n,
+                if n == 1 { 0 } else { 1 },
+                discard,
+                1,
+                vec![(1, value)],
+            ))
+            .unwrap();
             let p: Value = serde_json::from_slice(&cache.reply(&b, 1000).unwrap()).unwrap();
             if n == 4 {
                 assert_eq!(p, serde_json::json!({"rev":2,"patch":[]}))
@@ -181,13 +208,22 @@ mod tests {
     fn isolates_recipients_and_resets_on_gap_or_eviction() {
         let mut cache = Cache::default();
         let mut send = |id, n, name: &str, limit| {
-            let b = serde_json::to_vec(&(id, n, false, 1, vec![(7, name)])).unwrap();
-            serde_json::from_slice::<Value>(&cache.reply(&b, limit).unwrap()).unwrap()
+            let b = serde_json::to_vec(&(id, n, n - 1, false, 1, vec![(7, name)])).unwrap();
+            let reply = cache.reply(&b, limit).unwrap();
+            if reply.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&reply).unwrap()
+            }
         };
         assert_eq!(send(1, 1, "private", 1000)["rows"][0][1], "private");
         assert_eq!(send(2, 1, "public", 1000)["rows"][0][1], "public");
         assert_eq!(send(1, 2, "private", 1000)["patch"], serde_json::json!([]));
-        assert!(send(2, 3, "public", 0)["rows"].is_array());
-        assert!(send(1, 3, "private", 1000)["rows"].is_array());
+        assert!(send(2, 3, "public", 0).is_null());
+        assert!(send(1, 3, "private", 1000).is_null());
+        assert_eq!(
+            send(1, 4, "private", 1000),
+            serde_json::json!({"rev":4,"patch":[]})
+        );
     }
 }
